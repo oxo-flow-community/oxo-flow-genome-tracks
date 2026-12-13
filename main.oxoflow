@@ -15,6 +15,19 @@ version = "1.0.0"
 description = "Genome browser track generation from BAM files — oxo-flow port of epigen/genome_tracks"
 author = "oxo-flow-community"
 
+# Wall-time governance (bench fleet, 2026-12-13): with no declared limit the
+# engine applies its own short per-rule fallback, which killed split_sc_bam
+# mid-run ("Process exceeded time limit", exit -1) while its inline conda
+# env setup stalled against an air-gapped compute node (~6m19s of retries
+# against unreachable conda.anaconda.org; the bench now stages envs via
+# env-prebuild and runs with --skip-env-setup, but an explicit limit keeps
+# the run deterministic instead of riding the engine default). 24h mirrors
+# the oxo-flow-eager port default: fixture-scale rules finish in seconds,
+# live-scale deepTools/igv-reports runs keep ample headroom. Per-rule
+# [rules.resources] time_limit overrides this where a tighter cap fits.
+[defaults]
+time_limit = "24h"
+
 [config]
 # upstream config/config.yaml defaults, adapted paths
 project_name = "myData"
