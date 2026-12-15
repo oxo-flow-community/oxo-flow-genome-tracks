@@ -368,7 +368,9 @@ sinto filterbarcodes -b "$outdir/_stage/input.bam" -c "$meta" --outdir "$outdir"
 # touch-empty fallback breaks modern samtools merge ('failed to read
 # header', live)
 groups="{config.sc_groups}"
+[ -n "$groups" ] || { echo "config.sc_groups is empty; cannot split single-cell groups" >&2; exit 1; }
 for group in ${groups//,/ }; do
+  [ -n "$group" ] || { echo "empty group name in config.sc_groups" >&2; exit 1; }
   file="$outdir/$group.bam"
   if [ ! -s "$file" ]; then
     samtools view -H "$outdir/_stage/input.bam" | samtools view -b -o "$file" -

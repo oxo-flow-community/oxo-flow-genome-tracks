@@ -26,6 +26,46 @@ echo "==> validate"
 echo "==> lint (warnings are acceptable, errors are not)"
 "$OXO" lint main.oxoflow
 
+echo "==> metadata.json rule_count/scope match the workflow rules"
+python3 - <<'PY'
+import json
+import re
+import sys
+
+with open("metadata.json") as fh:
+    meta = json.load(fh)
+text = open("main.oxoflow").read()
+rule_names = []
+in_rules = False
+for line in text.splitlines():
+    stripped = line.strip()
+    if stripped == "[[rules]]":
+        in_rules = True
+        continue
+    if stripped.startswith("[") and stripped.endswith("]"):
+        in_rules = False
+        continue
+    if in_rules:
+        match = re.match(r'^name\s*=\s*"([^"]+)"\s*$', stripped)
+        if match:
+            rule_names.append(match.group(1))
+            in_rules = False
+
+if len(rule_names) != len(set(rule_names)):
+    sys.exit("duplicate rule names in main.oxoflow")
+scope = meta.get("scope", [])
+if meta.get("rule_count") != len(rule_names):
+    sys.exit("metadata.json rule_count {} != {} workflow rules".format(
+        meta.get("rule_count"), len(rule_names)))
+if set(scope) != set(rule_names):
+    missing = sorted(set(rule_names) - set(scope))
+    extra = sorted(set(scope) - set(rule_names))
+    sys.exit("metadata.json scope mismatch: missing={} extra={}".format(missing, extra))
+if len(scope) != len(set(scope)):
+    sys.exit("metadata.json scope has duplicate entries")
+print("metadata.json: {} rules, scope matches rule names".format(len(rule_names)))
+PY
+
 echo "==> dry-run with default config"
 # Engine headline wording changed in oxo-flow 0.20.1 (Traitome/oxo-flow#432):
 # the old "DAG: (dry-run) N rules would execute" became
@@ -101,6 +141,7 @@ for s in sc1 sc2; do
   printf '%s\n' "$block" | grep -Fq 'sinto filterbarcodes' || { echo "staging $s missing sinto"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'samtools index "$outdir/_stage/input.bam"' || { echo "staging $s does not index its staged input once"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'samtools view -H "$outdir/_stage/input.bam" | samtools view -b -o "$file" -' || { echo "staging $s missing header-only placeholder"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq '[ -n "$groups" ]' || { echo "staging $s missing empty sc_groups guard"; exit 1; }
 done
 for pair in sc1_g1 sc1_g2 sc2_g1 sc2_g2; do
   sample=${pair%%_*}
