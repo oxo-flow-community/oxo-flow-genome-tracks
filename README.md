@@ -22,11 +22,15 @@ can be shared online. You get merged, indexed BAMs, bigWig coverage files,
 per-gene/per-region track plots, and a UCSC track hub.
 
 Additional modes are ported (upstream v2.0.5 parity):
-- **Single-cell mode** (`sc_enabled`, on by default; live-verified
-  2026-08-23): sc samples are declared with a BAM + 2-column barcode TSV
-  (`sc_bam_dir` / `sc_metadata`); sinto `filterbarcodes` splits each sc BAM
-  per cell-barcode group, the per-group BAMs are merged and covered exactly
-  like bulk groups, and the sc groups join the same plots and hub.
+- **Single-cell mode** (`sc_enabled`, on by default; the original single-stage
+  chain was live-verified 2026-08-23, while the two-stage split race fix below
+  is validated/dry-run verified only so far): sc samples are declared with a
+  BAM + 2-column barcode TSV (`sc_bam_dir` / `sc_metadata`); sinto
+  `filterbarcodes` splits each sc BAM once per sample into per-group BAMs
+  (staged under `sc_sinto/<sc_sample>/`, then published as
+  `sc_bams/<sc_sample>/<sc_group>.bam`), the per-group BAMs are merged and
+  covered exactly like bulk groups, and the sc groups join the same plots and
+  hub.
 - **IGV report** (`igv_report_enabled`, off by default — deactivated upstream
   at v2.0.5): `make_bed` + `igv_report` build a self-contained `igv-report.html`
   of all merged BAMs (bulk + sc) over the annotated gene regions with
@@ -95,8 +99,9 @@ Derived from `main.oxoflow`:
   `[[values]] sc_group`). `sc_enabled = false` removes the sc rules from the
   graph entirely.
 - **Compute** — up to 4 CPUs / 4 GB per rule: `merge_bams`/`coverage`
-  (samtools / bamCoverage) and their sc variants (`split_sc_bam` sinto,
-  `merge_sc_bams`, `coverage_sc`) run with `threads = 4` / `4000M`; all other
+  (samtools / bamCoverage) and their sc variants (`split_sc_bam_sinto` sinto,
+  `merge_sc_bams`, `coverage_sc`) run with `threads = 4` / `4000M`; the
+  per-group `split_sc_bam` publishing step needs 1 CPU / 1 GB; all other
   rules need 1 CPU / 1 GB — except `igv_report`, which is pinned to the
   upstream 8000 MB minimum (`igv_report_memory`, static — oxo-flow resources
   cannot express upstream's dynamic `max(2 * size_mb, 8000)`).
@@ -138,7 +143,7 @@ oxo-flow run main.oxoflow -t env_export_pygenometracks env_export_enabled=true
 ```
 
 Results land under `results/genome_tracks/`: `merged_bams/` (bulk + sc),
-`bigWigs/` (+ UCSC hub), `sc_bams/<sc_sample>/` (sinto splits), `tracks/{gene|region}.pdf`,
+`bigWigs/` (+ UCSC hub), `sc_bams/<sc_sample>/` (per-group splits; staged once per sample under `sc_sinto/<sc_sample>/`), `tracks/{gene|region}.pdf`,
 `igv-report.html` (opt-in), `configs/`, `genes_annotated.tsv`.
 
 Configuration: all settings live in the `[config]` table of `main.oxoflow` —
@@ -160,7 +165,12 @@ bulk_groups)`): declare the union of bulk and sc groups in it — the engine
 re-consolidates it from the declared value plus `[[sample_groups]]` and
 `[[pairs]]` names, so `[[pairs]]` ids also appear in it (pre-existing port
 behavior; those groups have no BAM/bigWig and must be absent from
-`track_colors`).
+`track_colors`). Keep single-cell group names disjoint from bulk group
+names: `merge_sc_bams`/`coverage_sc` intentionally share the upstream
+`merged_bams/` and `bigWigs/` namespaces with `merge_bams`/`coverage`, so
+an overlapping name would make two rules write the same output path (the
+engine's lint warns at template level with W033; the shipped fixtures use
+distinct names `g1`/`g2` vs `untreated`/`treated`).
 
 ## Source
 
@@ -182,7 +192,7 @@ Created 2026-08-15; this workflow may lag behind upstream releases. See
 | `config_export` | `config_export` | python3 (stdlib) | `json.dump(config)` equivalent: `scripts/export_config.py` dumps the workflow's `[config]` table |
 | `annot_export` | `annot_export` | cp | identical (`cp` of the annotation CSV) |
 | `gene_list_export` | `gene_list_export` | cp | identical (`cp` of the gene list CSV) |
-| `split_sc_bam` | `split_sc_bam` | sinto 0.10.0 | live-verified 2026-08-23 (tx-ubuntu, exit 0 — see the site audit): same `sinto filterbarcodes -b -c --outdir -p` command + upstream's touch-empty-bam fallback for groups absent in a sample (replaced by a header-only-BAM fallback for modern samtools); fan-out via `[[values]]` `sc_sample` × `sc_group` (upstream derives them from the metadata TSVs at load time; oxo-flow declares them — keep `[[values]] sc_sample`/`sc_group` in sync with `sc_bam_dir`/`sc_metadata`/`sc_groups`); upstream's `{sample}` = BAM-path md5 is replaced by readable sc ids |
+| `split_sc_bam` | `split_sc_bam_sinto` + `split_sc_bam` | sinto 0.10.0 | the original single-stage rule was live-verified 2026-08-23 (tx-ubuntu, exit 0 — see the site audit): same `sinto filterbarcodes -b -c --outdir -p` command + upstream's touch-empty-bam fallback for groups absent in a sample (replaced by a header-only-BAM fallback for modern samtools). Concurrency fix (validate/lint/dry-run/debug verified on oxo-flow 0.35.1, pending live run): upstream runs sinto once per sample and emits all group BAMs in one pass, so the port now splits the work in two stages — `split_sc_bam_sinto` (one instance per `sc_sample`) stages the input BAM under `sc_sinto/<sc_sample>/_stage/`, indexes it once, runs sinto once into `sc_sinto/<sc_sample>/`, and writes header-only BAMs for absent groups; `split_sc_bam` (one instance per `sc_sample` × `sc_group`) publishes the declared `sc_bams/<sc_sample>/<sc_group>.bam` from the read-only staging dir (copy/hardlink + `samtools quickcheck`). Fan-out still uses `[[values]]` `sc_sample` × `sc_group` (upstream derives them from metadata TSVs at load time; keep `[[values]] sc_sample`/`sc_group` in sync with `sc_bam_dir`/`sc_metadata`/`sc_groups`); upstream's `{sample}` = BAM-path md5 is replaced by readable sc ids |
 | `merge_bams` (sc variant) | `merge_sc_bams` | samtools 1.19.2 | live-verified 2026-08-23: upstream switches `merge_bams` inputs per wildcard (sc groups read `sc_bams/`, bulk groups the annotation BAM column); oxo-flow cannot switch inputs per wildcard, so the sc variant is a separate rule writing the same `merged_bams/` namespace, gated on `sc_enabled` |
 | `coverage` (sc variant) | `coverage_sc` | deepTools 3.5.5 | live-verified 2026-08-23: same `bamCoverage` command as bulk `coverage`; sc groups' bigWigs join `plot_tracks`/`ucsc_hub` via `config.samples_list` |
 | `make_bed` | `make_bed` | awk | DRAFT: upstream projects `gene_annot_df` to `chr,start,end,name` in Python; the port uses an awk projection of `genes_annotated.tsv` (name,chr,start,end → BED4); gated on `igv_report_enabled` like the rule it feeds |
@@ -216,29 +226,38 @@ bash test/run.sh
 
 Runs `validate` + `lint` (warnings acceptable, errors not) + `dry-run` +
 a debug-instance check against `main.oxoflow`, including the single-cell
-path (all `split_sc_bam`/`merge_sc_bams`/`coverage_sc` instances in the
-default dry-run, `make_bed` + `igv_report` asserted to skip until
-`igv_report_enabled = true` + `-t igv_report` brings them in), the IGV
-shell rendering, and the `env_export_*` rules (skipped by default,
-running with `env_export_enabled = true`). Expects `oxo-flow` on `PATH`
-(or set `OXO=/path/to/oxo-flow`); CI runs the same script on every push.
+path (all `split_sc_bam_sinto`/`split_sc_bam`/`merge_sc_bams`/
+`coverage_sc` instances in the default dry-run, `sc_enabled=false`
+disabling the sc chain, sinto invoked exactly once per sample with no
+sinto/index in the per-group `split_sc_bam` publishers, the declared
+`sc_bams/<sample>/<group>.bam` output contract and `merge_sc_bams` input
+globs, merge shell strictness/validation steps, `make_bed` + `igv_report`
+asserted to skip until `igv_report_enabled = true` + `-t igv_report`
+brings them in), the IGV shell rendering, and the `env_export_*` rules
+(skipped by default, running with `env_export_enabled = true`). Expects
+`oxo-flow` on `PATH` (or set `OXO=/path/to/oxo-flow`); CI runs the same
+script on every push.
 
-Live status (see the [site audit](https://oxo-flow-community.github.io/about/audits/genome-tracks-2026-08/)): the single-cell chain
-(`split_sc_bam` → `merge_sc_bams` → `coverage_sc`) was live-run on
-2026-08-23 on tx-ubuntu — the sinto env built, `coverage_sc` exit 0 with
-the fixture BAMs (fixtures already on disk; sinto needs a `CB` tag per
-read — the generated BAMs have it), and the run's fixes (index fixture
-BAMs, `setuptools <81` + `samtools` pins in the sinto env, header-only-BAM
-fallback, `plot_enabled` gate) landed in main via PR #2, so the sc rules on
-main are the live-run tree. The remaining DRAFT items are the IGV report
-(`envs/igv_reports.yaml` not built yet) and the env_export real-env builds
-(mechanics live-verified with conda 26.1.1). Minimal remaining live scope:
-on a Linux box with conda, `conda env create -f envs/igv_reports.yaml` and
-`oxo-flow run main.oxoflow -t igv_report igv_report_enabled=true` (verify
-the `Variants`→`Genes and genomic regions` label swap in the HTML); and
-`oxo-flow run main.oxoflow -t env_export_pygenometracks
-env_export_enabled=true` (verify the resolved YAML lands in
-`results/genome_tracks/envs/`).
+Live status (see the [site audit](https://oxo-flow-community.github.io/about/audits/genome-tracks-2026-08/)): the original single-stage
+single-cell chain (`split_sc_bam` → `merge_sc_bams` → `coverage_sc`) was
+live-run on 2026-08-23 on tx-ubuntu — the sinto env built, `coverage_sc`
+exit 0 with the fixture BAMs (fixtures already on disk; sinto needs a `CB`
+tag per read — the generated BAMs have it), and the run's fixes (index
+fixture BAMs, `setuptools <81` + `samtools` pins in the sinto env,
+header-only-BAM fallback, `plot_enabled` gate) landed in main via PR #2.
+The two-stage split (`split_sc_bam_sinto` → `split_sc_bam`, fixing
+the concurrent-sinto/index race) is validate/lint/dry-run/debug verified
+on oxo-flow 0.35.1 (2026-12-16) but has **not** been live-run yet. The
+remaining DRAFT items are the IGV report (`envs/igv_reports.yaml` not built
+yet) and the env_export real-env builds (mechanics live-verified with conda
+26.1.1). Minimal remaining live scope: on a Linux box with conda, live-run
+the refactored sc chain (`oxo-flow run main.oxoflow -t coverage_sc`) to
+confirm the two-stage split produces the same group BAMs; `conda env create
+-f envs/igv_reports.yaml` and `oxo-flow run main.oxoflow -t igv_report
+igv_report_enabled=true` (verify the `Variants`→`Genes and genomic regions`
+label swap in the HTML); and `oxo-flow run main.oxoflow -t
+env_export_pygenometracks env_export_enabled=true` (verify the resolved YAML
+lands in `results/genome_tracks/envs/`).
 
 ## License
 

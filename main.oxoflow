@@ -130,9 +130,15 @@ input = ["{config.bam_dir}/{sample}/*.bam"]
 output = ["{config.result_path}/genome_tracks/merged_bams/{sample}.bam"]
 log = "logs/rules/merge_bams_{sample}.log"
 shell = """
-samtools merge -@ {threads} {output[0]} {input}
-
-samtools index -@ {threads} -b {output[0]}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+# clear stale outputs so a failed re-run can never hide behind old files
+rm -f "$out" "$out.bai"
+samtools merge -@ {threads} "$out" {input}
+samtools quickcheck "$out"
+samtools index -@ {threads} -b "$out"
+[ -s "$out.bai" ] || { echo "missing index: $out.bai" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -309,9 +315,12 @@ memory = "1000M"
 # Single-cell (sinto) + IGV-report rules
 # ===========================================================================
 # Ported from upstream workflow/rules/prepare.smk + visualization.smk.
-# The sc rules (split_sc_bam / merge_sc_bams / coverage_sc) are
-# live-verified: the full sc chain ran exit 0 on tx-ubuntu on 2026-08-23
+# The original sc chain (pre-fix single-stage split_sc_bam, plus
+# merge_sc_bams / coverage_sc) ran exit 0 on tx-ubuntu on 2026-08-23
 # (see README "Test" and the site audit docs/about/audits/genome-tracks-2026-08.md).
+# The two-stage split (split_sc_bam_sinto + split_sc_bam) that fixes
+# the concurrent-sinto race has been validate/lint/dry-run/debug verified
+# (oxo-flow 0.35.1, 2026-12-16) but not yet live-run — do not claim it live.
 # The IGV rules (make_bed + igv_report) remain DRAFT — the igv-reports
 # conda env has not been built yet. The sc rules are gated on
 # config.sc_enabled, the IGV rules on config.igv_report_enabled — with the
@@ -321,36 +330,91 @@ memory = "1000M"
 # split a single-cell BAM into per-group BAMs by cell barcode using sinto
 # https://timoast.github.io/sinto/basic_usage.html#filter-cell-barcodes-from-bam-file
 # (upstream split_sc_bam; {sample} = md5 of the BAM path upstream — the port
-# uses readable ids declared in [[values]] sc_sample; the touch loop creates
-# an empty .bam for groups absent in this sample so the downstream
-# samtools merge always succeeds)
+# uses readable ids declared in [[values]] sc_sample).
+# Two-stage split (concurrency fix): sinto emits ALL group BAMs in one pass
+# and sinto fetch() needs the BAM index, so running it once per
+# (sc_sample, sc_group) instance raced both on the shared input index and on
+# sibling group BAMs in the same output directory. Stage 1 (this rule) runs
+# ONCE per sc_sample: index the staged input BAM once and split every group
+# into a per-sample staging directory. Groups absent in the sample get a
+# HEADER-ONLY BAM here (upstream's touch-empty fallback breaks modern
+# samtools merge, live). Stage 2 (split_sc_bam below) publishes each
+# declared sc_bams/{sc_sample}/{sc_group}.bam from the read-only staging dir.
 [[rules]]
-name = "split_sc_bam"
-description = "Split a single-cell BAM into per-group BAMs by cell barcode (sinto filterbarcodes)"
+name = "split_sc_bam_sinto"
+description = "Split a single-cell BAM into per-group BAMs by cell barcode (sinto filterbarcodes, once per sample)"
 input = ["{config.sc_bam_dir}/{sc_sample}.bam", "{config.sc_metadata}/{sc_sample}.tsv"]
-output = ["{config.result_path}/genome_tracks/sc_bams/{sc_sample}/{sc_group}.bam"]
-log = "logs/rules/split_sc_bam_{sc_sample}_{sc_group}.log"
+output = ["{config.result_path}/genome_tracks/sc_sinto/{sc_sample}/"]
+log = "logs/rules/split_sc_bam_sinto_{sc_sample}.log"
 when = "config.sc_enabled"
 shell = """
-# sinto fetch() requires the BAM index; the synthetic fixtures ship
-# unindexed (live: 'fetch called on bamfile without index') — index
-# first (idempotent, cheap on the mini fixtures).
-samtools index {input[0]}
-sinto filterbarcodes -b {input[0]} -c {input[1]} --outdir $(dirname {output[0]}) -p {threads}
-
+set -euo pipefail
+in={input[0]}
+meta={input[1]}
+outdir={output[0]}
+outdir=${outdir%/}
+mkdir -p "$outdir/_stage"
+# clear stale staging files so a forced re-run cannot expose old splits
+rm -f "$outdir"/*.bam "$outdir"/*.bai "$outdir/_stage/input.bam" "$outdir/_stage/input.bam.bai"
+# stage the input BAM once and index the staged copy once (hardlink when
+# possible) — the input directory is never mutated and every sinto read
+# shares one index
+if ! ln "$in" "$outdir/_stage/input.bam" 2>/dev/null; then
+  cp -fL "$in" "$outdir/_stage/input.bam"
+fi
+samtools index "$outdir/_stage/input.bam"
+sinto filterbarcodes -b "$outdir/_stage/input.bam" -c "$meta" --outdir "$outdir" -p {threads}
 # group absent in this sample: write a HEADER-ONLY bam — upstream's
 # touch-empty fallback breaks modern samtools merge ('failed to read
 # header', live)
-for file in {output}; do
+groups="{config.sc_groups}"
+for group in ${groups//,/ }; do
+  file="$outdir/$group.bam"
   if [ ! -s "$file" ]; then
-    samtools view -H {input[0]} | samtools view -b -o "$file" -
+    samtools view -H "$outdir/_stage/input.bam" | samtools view -b -o "$file" -
   fi
+  samtools quickcheck "$file"
 done
 """
 
 [rules.resources]
 threads = 4
 memory = "4000M"
+
+[rules.environment]
+conda = "envs/sinto.yaml"
+
+# Stage 2 of the single-cell split: publish the declared per-group BAM path
+# from the read-only staging directory produced once per sample by
+# split_sc_bam_sinto. Each instance writes ONLY its own declared output (copy
+# or hardlink, never a shared sinto run), so per-group instances cannot race.
+# merge_sc_bams keeps consuming the same sc_bams/*/{sc_group}.bam contract.
+[[rules]]
+name = "split_sc_bam"
+description = "Publish the per-group split BAM for a single-cell sample from the staged sinto output"
+input = { path = "{config.result_path}/genome_tracks/sc_sinto/{sc_sample}/" }
+output = ["{config.result_path}/genome_tracks/sc_bams/{sc_sample}/{sc_group}.bam"]
+log = "logs/rules/split_sc_bam_{sc_sample}_{sc_group}.log"
+when = "config.sc_enabled"
+shell = """
+set -euo pipefail
+stage={input[0]}
+stage=${stage%/}
+src="$stage/{sc_group}.bam"
+out={output[0]}
+mkdir -p "${out%/*}"
+[ -s "$src" ] || { echo "missing staged split BAM: $src" >&2; exit 1; }
+rm -f "$out"
+if ! ln "$src" "$out" 2>/dev/null; then
+  cp -fL "$src" "$out"
+fi
+[ -s "$out" ] || { echo "missing published split BAM: $out" >&2; exit 1; }
+samtools quickcheck "$out"
+"""
+
+[rules.resources]
+threads = 1
+memory = "1000M"
 
 [rules.environment]
 conda = "envs/sinto.yaml"
@@ -368,9 +432,15 @@ log = "logs/rules/merge_sc_bams_{sc_group}.log"
 when = "config.sc_enabled"
 depends_on = ["split_sc_bam"]
 shell = """
-samtools merge -@ {threads} {output[0]} {input}
-
-samtools index -@ {threads} -b {output[0]}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+# clear stale outputs so a failed re-run can never hide behind old files
+rm -f "$out" "$out.bai"
+samtools merge -@ {threads} "$out" {input}
+samtools quickcheck "$out"
+samtools index -@ {threads} -b "$out"
+[ -s "$out.bai" ] || { echo "missing index: $out.bai" >&2; exit 1; }
 """
 
 [rules.resources]
