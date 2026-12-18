@@ -7,6 +7,8 @@ dependencies:
   - sinto=0.10.0
   # sinto imports pkg_resources (setuptools >=81 removed it, live) and
   # the split rule indexes the fixture BAMs first (live: 'fetch called
-  # on bamfile without index').
-  - setuptools <81
-  - samtools
+  # on bamfile without index'). Pin every direct dependency exactly so
+  # rebuilds cannot drift (audited by test/test_scripts.py).
+  - setuptools=80.9.0
+  - samtools=1.19.2
+  - python=3.10.13
