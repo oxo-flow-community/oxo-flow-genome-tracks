@@ -2,56 +2,116 @@
 """Port of the upstream genome_tracks Snakefile load-time gene annotation logic.
 
 Upstream (workflow/Snakefile + workflow/rules/common.smk):
-  * parse_gene():   scan the gzipped 12-column genome BED for every line whose
-                    name (col 4) equals the gene, take the min start and max
-                    end across isoforms, extend by base_buffer, count isoforms.
+  * parse_gene():   scan the genome BED for every line whose name (col 4)
+                    equals the gene, take the min start and max end across
+                    isoforms, extend by base_buffer, count isoforms.
   * parse_region(): for "chr:start-end" entries take the coordinates verbatim,
                     count = 1 (no BED lookup, no base_buffer).
   * genes not found in the BED are dropped and written to
                     {result_path}/genes_not_found.csv.
   * gene names with ":" are replaced by "-" (output file naming).
 
+Robustness beyond upstream: the BED may be plain text or gzip-compressed
+(detected from the gzip magic bytes, not the file name), comment lines and
+space/tab-delimited track/browser header lines and blank lines are skipped,
+and malformed records (fewer than 4 columns, non-integer coordinates,
+end < start) fail with a clear nonzero error instead of a traceback. A gene
+list with no entries or with no gene/region found in the BED fails closed
+(the not-found list is still written for diagnosis) rather than emitting an
+empty annotation table.
+
 Output: tab-separated table with one row per gene:
         name<TAB>chr<TAB>start<TAB>end<TAB>count<TAB>ymax
-The ymax column comes from the gene_list CSV (config key 'gene_list').
+The ymax column comes from the gene list CSV (config key 'gene_list').
 
 Usage:
-  annotate_genes.py --gene-list FILE.csv --genome-bed FILE.bed.gz \
+  annotate_genes.py --gene-list FILE.csv --genome-bed FILE.bed[.gz] \
       --base-buffer N --out OUT.tsv --not-found-out OUT.csv
 """
 import argparse
 import csv
 import gzip
+import os
 import re
 import sys
 
-REGION_RE = re.compile(r"^chr[0-9XY]+:[0-9]+-[0-9]+$")
+REGION_RE = re.compile(r"^chr[0-9XY]+:([0-9]+)-([0-9]+)$")
 
 
-def parse_gene(gene, bed_path, base_buffer):
+class BedFormatError(ValueError):
+    """Raised for malformed genome BED input."""
+
+
+def open_bed(path):
+    """Open a plain-text or gzip-compressed BED file for reading."""
+    with open(path, "rb") as probe:
+        magic = probe.read(2)
+    if magic == b"\x1f\x8b":
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, "rt", encoding="utf-8")
+
+
+def load_gene_intervals(bed_path):
+    """Parse the BED once into {name: [chrom, min_start, max_end, count]}."""
+    intervals = {}
+    with open_bed(bed_path) as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split()
+            # BED header lines use spaces or tabs ("track name=..." /
+            # "track\tname=..."); recognize the first token before shape checks.
+            if fields and fields[0] in ("track", "browser"):
+                continue
+            if len(fields) < 4:
+                raise BedFormatError(
+                    "{}:{}: expected at least 4 BED columns "
+                    "(chrom start end name), got {}".format(
+                        bed_path, lineno, len(fields)
+                    )
+                )
+            chrom, start_s, end_s, name = fields[:4]
+            try:
+                start, end = int(start_s), int(end_s)
+            except ValueError:
+                raise BedFormatError(
+                    "{}:{}: BED coordinates must be integers, got {!r}, {!r}".format(
+                        bed_path, lineno, start_s, end_s
+                    )
+                )
+            if start < 0 or end < start:
+                raise BedFormatError(
+                    "{}:{}: invalid BED interval {}:{}-{}".format(
+                        bed_path, lineno, chrom, start, end
+                    )
+                )
+            entry = intervals.get(name)
+            if entry is None:
+                intervals[name] = [chrom, start, end, 1]
+            else:
+                if start < entry[1]:
+                    entry[1] = start
+                if end > entry[2]:
+                    entry[2] = end
+                entry[3] += 1
+    return intervals
+
+
+def parse_gene(gene, intervals, base_buffer):
     """Return (chr, start, end, count) of the gene or None if not found."""
-    count = 0
-    start = end = chrom = None
-    with gzip.open(bed_path, "rt") as f:
-        for line in f:
-            parsed_line = line.split()
-            if parsed_line[3] == gene:
-                count += 1
-                tmp_chrom, tmp_start, tmp_end = parsed_line[:3]
-                if count == 1:
-                    chrom, start, end = tmp_chrom, tmp_start, tmp_end
-                else:
-                    if int(tmp_start) < int(start):
-                        start = tmp_start
-                    if int(tmp_end) > int(end):
-                        end = tmp_end
-        if count == 0:
-            return None
-    return chrom, int(start) - base_buffer, int(end) + base_buffer, count
+    entry = intervals.get(gene)
+    if entry is None:
+        return None
+    chrom, start, end, count = entry
+    return chrom, start - base_buffer, end + base_buffer, count
 
 
 def parse_region(region):
-    chrom, start, end = region.replace("-", ":").split(":")
+    match = REGION_RE.match(region)
+    if match is None:
+        raise BedFormatError("invalid region name: {!r}".format(region))
+    chrom, start, end = region.split(":")[0], match.group(1), match.group(2)
     return chrom, int(start), int(end), 1
 
 
@@ -70,6 +130,21 @@ def main():
         for row in reader:
             gene_dict[row["gene_region"]] = row["ymax"]
 
+    if not gene_dict:
+        print(
+            "annotate_genes: error: gene list {} contains no entries".format(
+                args.gene_list
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        intervals = load_gene_intervals(args.genome_bed)
+    except (BedFormatError, OSError) as exc:
+        print("annotate_genes: error: {}".format(exc), file=sys.stderr)
+        return 1
+
     genes = list(gene_dict.keys())
 
     # find gtrack parameters for each gene and handle genes not found
@@ -79,31 +154,43 @@ def main():
         if REGION_RE.match(gene):
             gene_annot_list.append(parse_region(gene) + (gene_dict[gene],))
         else:
-            tmp_val = parse_gene(gene, args.genome_bed, args.base_buffer)
+            tmp_val = parse_gene(gene, intervals, args.base_buffer)
             if tmp_val is None:
                 remove_genes.append(gene)
             else:
                 gene_annot_list.append(tmp_val + (gene_dict[gene],))
 
-    # save text file containing genes that were not found in the genome BED
-    if len(remove_genes) > 0:
+    # save genes not found in the BED; remove a stale list when none are missing
+    if remove_genes:
         with open(args.not_found_out, "w", newline="") as f:
             for g in remove_genes:
                 f.write(g + "\n")
-        genes = [g for g in genes if g not in remove_genes]
+    elif os.path.exists(args.not_found_out):
+        os.remove(args.not_found_out)
+    if not gene_annot_list:
+        # fail closed: an empty annotation table would silently break
+        # downstream plotting/make_bed and hides a typo in the gene list
+        print(
+            "annotate_genes: error: none of the {} gene list entries were found "
+            "in {} (see {})".format(
+                len(genes), args.genome_bed, args.not_found_out
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    genes = [g for g in genes if g not in remove_genes]
 
     # ':' -> '-' in gene names (output file naming, as upstream)
     genes = [g.replace(":", "-") for g in genes]
 
     with open(args.out, "w") as f:
-        for name, (chrom, start, end, count, ymax) in zip(
-            genes, gene_annot_list
-        ):
+        for name, (chrom, start, end, count, ymax) in zip(genes, gene_annot_list):
             f.write(
                 "{}\t{}\t{}\t{}\t{}\t{}\n".format(
                     name, chrom, start, end, count, ymax
                 )
             )
+    return 0
 
 
 if __name__ == "__main__":

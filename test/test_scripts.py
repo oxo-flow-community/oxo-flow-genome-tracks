@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Unit, audit and mutation-sensitivity tests for genome-tracks helper scripts."""
+import gzip
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+ENVS = ROOT / "envs"
+PY = sys.executable
+
+
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+
+class TestAnnotateGenes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="annotate-genes-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.gene_list = self.tmp / "genes.csv"
+        self.gene_list.write_text(
+            "gene_region,ymax\nchr1:1000-2000,0\nTmem26,10\nMissing,5\n"
+        )
+        self.plain_bed = self.tmp / "ref.bed"
+        self.plain_bed.write_text(
+            "# comment line\n"
+            "track name=ref\n"
+            "track\tname=tabbed\n"
+            "browser position chr1:1-10\n"
+            "browser\tposition\tchr1:1-10\n"
+            "\n"
+            "chr1\t100000\t100500\tTmem26\t0\t+\t100000\t100500\t0\t1\t500,\t0,\n"
+            "chr1\t100100\t101000\tTmem26\t0\t+\t100100\t101000\t0\t1\t900,\t0,\n"
+            "chr1\t5000\t6000\tOtherGene\t0\t+\t5000\t6000\t0\t1\t1000,\t0,\n"
+        )
+        self.gz_bed = self.tmp / "ref.bed.gz"
+        with open(self.gz_bed, "wb") as raw:
+            raw.write(gzip.compress(self.plain_bed.read_bytes()))
+
+    def invoke(self, bed, out_name="out.tsv", gene_list=None, script=None):
+        out = self.tmp / out_name
+        nf = self.tmp / ("notfound-" + out_name + ".csv")
+        script = script or SCRIPTS / "annotate_genes.py"
+        proc = run([PY, str(script), "--gene-list", str(gene_list or self.gene_list),
+                    "--genome-bed", str(bed), "--base-buffer", "2000",
+                    "--out", str(out), "--not-found-out", str(nf)])
+        return proc, out, nf
+
+    def test_plain_and_gzip_numeric_annotation(self):
+        expected = (
+            "chr1-1000-2000\tchr1\t1000\t2000\t1\t0\n"
+            "Tmem26\tchr1\t98000\t103000\t2\t10\n"
+        )
+        p1, out1, nf1 = self.invoke(self.plain_bed, "plain.tsv")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertEqual(out1.read_text(), expected)
+        self.assertEqual(nf1.read_text(), "Missing\n")
+        p2, out2, nf2 = self.invoke(self.gz_bed, "gz.tsv")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertEqual(out2.read_text(), expected)
+        self.assertEqual(out2.read_text(), out1.read_text())
+        self.assertEqual(nf2.read_text(), "Missing\n")
+
+    def test_fixture_bed_values(self):
+        out = self.tmp / "fixture.tsv"
+        nf = self.tmp / "fixture-notfound.csv"
+        proc = run([PY, str(SCRIPTS / "annotate_genes.py"),
+                    "--gene-list", str(ROOT / "test/fixtures/genes.csv"),
+                    "--genome-bed", str(ROOT / "test/fixtures/genome_bed/ref.bed.gz"),
+                    "--base-buffer", "2000", "--out", str(out),
+                    "--not-found-out", str(nf)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows = [line.split("\t") for line in out.read_text().splitlines()]
+        self.assertEqual(rows, [
+            ["chr1-1000-2000", "chr1", "1000", "2000", "1", "0"],
+            ["Tmem26", "chr1", "98000", "103000", "2", "10"],
+        ])
+        self.assertFalse(nf.exists(), "empty not-found file should not be created")
+
+    def test_malformed_inputs_fail_with_clear_error(self):
+        cases = [
+            ("short.bed", "chr1\t1\t2\n", "expected at least 4 BED columns"),
+            ("coords.bed", "chr1\tX\t5\tTmem26\n", "must be integers"),
+            ("order.bed", "chr1\t10\t5\tTmem26\n", "invalid BED interval"),
+        ]
+        for name, text, needle in cases:
+            bed = self.tmp / name
+            bed.write_text(text)
+            proc, out, _ = self.invoke(bed, name + ".tsv")
+            self.assertNotEqual(proc.returncode, 0, name)
+            self.assertIn(needle, proc.stderr, name)
+            self.assertIn(name + ":1:", proc.stderr, name)
+            self.assertFalse(out.exists(), name)
+
+    def test_all_genes_missing_fails_closed(self):
+        missing = self.tmp / "missing.csv"
+        missing.write_text("gene_region,ymax\nNotInBed,1\n")
+        proc, out, nf = self.invoke(self.plain_bed, "missing.tsv", gene_list=missing)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("none of the 1 gene list entries were found", proc.stderr)
+        self.assertFalse(out.exists(), "empty annotation output must not be accepted")
+        self.assertEqual(nf.read_text(), "NotInBed\n")
+
+    def test_empty_gene_list_fails_closed(self):
+        empty = self.tmp / "empty.csv"
+        empty.write_text("gene_region,ymax\n")
+        proc, out, _ = self.invoke(self.plain_bed, "empty.tsv", gene_list=empty)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("contains no entries", proc.stderr)
+        self.assertFalse(out.exists())
+
+    def test_validation_mutation_is_detected(self):
+        mutated = self.tmp / "mutated_annotate.py"
+        src = (SCRIPTS / "annotate_genes.py").read_text()
+        self.assertIn("if len(fields) < 4:", src)
+        mutated.write_text(src.replace("if len(fields) < 4:", "if False:"))
+        bed = self.tmp / "short2.bed"
+        bed.write_text("chr1\t1\t2\n")
+        orig_proc, _, _ = self.invoke(bed, "orig.tsv")
+        mut_proc, _, _ = self.invoke(bed, "mut.tsv", script=mutated)
+        self.assertNotEqual(orig_proc.returncode, 0)
+        self.assertIn("expected at least 4 BED columns", orig_proc.stderr)
+        self.assertNotIn("expected at least 4 BED columns", mut_proc.stderr)
+        self.assertNotEqual(mut_proc.returncode, 0)
+
+
+class TestUcscHub(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ucsc-hub-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bw = self.tmp / "bigWigs"
+        self.bw.mkdir()
+        for g in ("treated", "untreated", "g1"):
+            (self.bw / f"{g}.bw").write_bytes(b"bigwig-stub-" + g.encode())
+
+    def invoke(self, groups, colors="untreated=#800080,treated=#00FFFF", script=None):
+        return run([PY, str(script or SCRIPTS / "ucsc_hub.py"),
+                    "--bw-dir", str(self.bw), "--genome", "mm10",
+                    "--project-name", "myData", "--email", "e@x",
+                    "--groups", groups, "--colors", colors])
+
+    def test_hub_content_numeric_colors_and_missing_group_skip(self):
+        gdir = self.bw / "mm10"
+        gdir.mkdir()
+        proc = self.invoke("g1,missing,chr1-1000-2000,treated,untreated")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        links = {p.name for p in gdir.iterdir() if p.is_symlink()}
+        self.assertEqual(links, {"g1.bw", "treated.bw", "untreated.bw"})
+        self.assertEqual(os.readlink(gdir / "treated.bw"), "../treated.bw")
+        self.assertEqual((self.bw / "genomes.txt").read_text(),
+                         "genome mm10\ntrackDb mm10/trackDb.txt\n")
+        self.assertEqual((self.bw / "hub.txt").read_text(),
+                         "hub myData\nshortLabel myData\nlongLabel myData\n"
+                         "genomesFile genomes.txt\nemail e@x\n")
+        tdb = (gdir / "trackDb.txt").read_text()
+        self.assertNotIn("track missing", tdb)
+        self.assertNotIn("track chr1-1000-2000", tdb)
+        for group in ("g1", "treated", "untreated"):
+            self.assertIn(f"track {group}\n", tdb)
+        colors = dict(
+            (m.group(1), m.group(2))
+            for m in re.finditer(
+                r"^track (\S+)\n(?:(?!^track ).*\n)*?color ([0-9,]+)", tdb, re.M)
+        )
+        self.assertEqual(colors, {
+            "g1": "0,0,0",
+            "treated": "0,255,255",
+            "untreated": "128,0,128",
+        })
+        self.assertEqual(len(re.findall(r"^track \S+$", tdb, re.M)), 4)
+
+    def test_rerun_removes_stale_symlinks_for_removed_groups(self):
+        gdir = self.bw / "mm10"
+        gdir.mkdir()
+        (gdir / "ghost.bw").symlink_to("../ghost.bw")
+        (gdir / "oldgroup.bw").symlink_to("../oldgroup.bw")
+        # fake stale link for a group present on disk but not in --groups
+        proc = self.invoke("treated,untreated")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((gdir / "ghost.bw").exists())
+        self.assertFalse((gdir / "oldgroup.bw").is_symlink())
+        self.assertFalse((gdir / "g1.bw").is_symlink())
+        self.assertEqual((gdir / "treated.bw").resolve(), (self.bw / "treated.bw").resolve())
+        tdb = (gdir / "trackDb.txt").read_text()
+        self.assertNotIn("track g1", tdb)
+        self.assertNotIn("track ghost", tdb)
+
+    def test_stale_cleanup_mutation_is_detected(self):
+        gdir = self.bw / "mm10"
+        gdir.mkdir()
+        mutated = self.tmp / "mutated_ucsc_hub.py"
+        src = (SCRIPTS / "ucsc_hub.py").read_text()
+        needle = "for name in sorted(os.listdir(genome_dir)):"
+        self.assertIn(needle, src)
+        mutated.write_text(src.replace(needle, "for name in []:"))
+        (gdir / "ghost.bw").symlink_to("../ghost.bw")
+        p_mut = self.invoke("treated,untreated", script=mutated)
+        self.assertEqual(p_mut.returncode, 0, p_mut.stderr)
+        self.assertTrue((gdir / "ghost.bw").is_symlink(),
+                        "mutated script should leave the stale link")
+        (gdir / "ghost.bw").unlink()
+        p_orig = self.invoke("treated,untreated")
+        self.assertEqual(p_orig.returncode, 0, p_orig.stderr)
+        self.assertFalse((gdir / "ghost.bw").is_symlink())
+
+    def test_empty_groups_fails_closed(self):
+        proc = self.invoke("")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--groups is empty", proc.stderr)
+
+
+class TestExportConfig(unittest.TestCase):
+    def test_export_matches_config_table(self):
+        with tempfile.TemporaryDirectory(prefix="export-config-") as tmp:
+            out = Path(tmp) / "config.json"
+            proc = run([PY, str(SCRIPTS / "export_config.py"),
+                        str(ROOT / "main.oxoflow"), str(out)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            exported = json.loads(out.read_text())
+            with open(ROOT / "main.oxoflow", "rb") as fh:
+                declared = tomllib.load(fh)["config"]
+            self.assertEqual(exported, declared)
+            self.assertEqual(exported["width"], "20")
+            self.assertEqual(exported["base_buffer"], "2000")
+            self.assertIs(exported["sc_enabled"], True)
+            self.assertIs(exported["plot_enabled"], False)
+            self.assertEqual(exported["sc_groups"], "g1,g2")
+            self.assertNotIn("samples_list", exported)
+            self.assertNotIn("samples_cohort", exported)
+
+    def test_bad_usage_returns_nonzero(self):
+        proc = run([PY, str(SCRIPTS / "export_config.py")])
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("usage:", proc.stderr)
+
+
+def parse_env_spec(path):
+    """Return (conda deps, pip deps) from the simple env YAML files."""
+    conda, pip = [], []
+    in_deps = False
+    pip_indent = None
+    for raw in path.read_text().splitlines():
+        stripped = raw.strip()
+        indent = len(raw) - len(raw.lstrip())
+        if stripped == "dependencies:":
+            in_deps = True
+            continue
+        if not in_deps or not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- "):
+            item = stripped[2:].strip()
+            if item == "pip:":
+                pip_indent = indent
+                continue
+            if pip_indent is not None and indent > pip_indent:
+                pip.append(item)
+            else:
+                pip_indent = None
+                conda.append(item)
+    return conda, pip
+
+
+class TestEnvPinsAndStaticSweep(unittest.TestCase):
+    def test_every_env_dependency_is_exactly_pinned(self):
+        expected = {
+            "pygenometracks.yaml": {
+                "samtools": "1.19.2", "deeptools": "3.5.5", "pygenometracks": "3.8",
+                "python": "3.10.13", "pip": "24.0",
+            },
+            "sinto.yaml": {
+                "sinto": "0.10.0", "setuptools": "80.9.0",
+                "samtools": "1.18", "python": "3.10.8",
+            },
+            "igv_reports.yaml": {
+                "igv-reports": "1.14.1", "python": "3.8.19", "pysam": "0.22.0",
+            },
+        }
+        for name, want in expected.items():
+            path = ENVS / name
+            self.assertTrue(path.is_file(), name)
+            conda, pip = parse_env_spec(path)
+            pins = {}
+            for dep in conda:
+                m = re.fullmatch(r"([A-Za-z0-9_.-]+)=([0-9][A-Za-z0-9._-]*)", dep)
+                self.assertIsNotNone(m, f"{name}: unpinned conda dep {dep!r}")
+                pins[m.group(1)] = m.group(2)
+            self.assertEqual(pins, want, name)
+            for dep in pip:
+                m = re.fullmatch(r"([A-Za-z0-9_.-]+)==([0-9][A-Za-z0-9._-]*)", dep)
+                self.assertIsNotNone(m, f"{name}: unpinned pip dep {dep!r}")
+                self.assertEqual(dep, "gtracks==1.12.6", name)
+        self.assertEqual(parse_env_spec(ENVS / "pygenometracks.yaml")[1],
+                         ["gtracks==1.12.6"])
+
+    def test_unpinned_dependency_mutation_is_rejected(self):
+        pin_re = r"([A-Za-z0-9_.-]+)=([0-9][A-Za-z0-9._-]*)"
+        src = (ENVS / "sinto.yaml").read_text()
+        mutated = src.replace("samtools=1.18", "samtools").replace(
+            "setuptools=80.9.0", "setuptools <81")
+        tmp = Path(tempfile.mkdtemp(prefix="env-pin-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "sinto.yaml"
+        path.write_text(mutated)
+        bad = [d for d in parse_env_spec(path)[0] if not re.fullmatch(pin_re, d)]
+        self.assertEqual(sorted(bad), ["samtools", "setuptools <81"])
+        good = [d for d in parse_env_spec(ENVS / "sinto.yaml")[0]
+                if not re.fullmatch(pin_re, d)]
+        self.assertEqual(good, [])
+
+    def test_metadata_reports_versions_and_honest_scope(self):
+        meta = json.loads((ROOT / "metadata.json").read_text())
+        reqs = " ".join(meta["installation"]["requirements"])
+        for needle in ("samtools 1.19.2", "sinto 0.10.0", "setuptools 80.9.0",
+                       "samtools 1.18", "python 3.10.8", "python 3.10.13",
+                       "python 3.8.19"):
+            self.assertIn(needle, reqs)
+        self.assertNotEqual(meta.get("rating"), "live-verified")
+        verification = meta.get("verification")
+        self.assertIsInstance(verification, dict)
+        self.assertTrue(verification.get("summary", "").strip())
+        not_live = " ".join(verification.get("not_live_verified", []))
+        self.assertIn("igv_report", not_live)
+        self.assertIn("two-stage", not_live)
+        self.assertIn("env_export", not_live)
+        solves = verification.get("env_solve_check", {})
+        self.assertIn("linux-64", solves.get("method", ""))
+        for env_name in ("igv_reports.yaml", "pygenometracks.yaml", "sinto.yaml"):
+            self.assertIn("packages", solves.get(env_name, ""), env_name)
+
+    def test_no_container_directives_and_expected_envs(self):
+        text = (ROOT / "main.oxoflow").read_text()
+        self.assertIsNone(re.search(r"^\s*(docker|singularity|apptainer|container)\s*=",
+                                   text, re.M))
+        self.assertNotIn("docker://", text)
+        self.assertNotIn("singularity://", text)
+        wf = tomllib.loads(text)
+        rules = {r["name"]: r for r in wf["rules"]}
+        expected_env = {
+            "merge_bams": "pygenometracks.yaml",
+            "coverage": "pygenometracks.yaml",
+            "plot_tracks": "pygenometracks.yaml",
+            "split_sc_bam_sinto": "sinto.yaml",
+            "split_sc_bam": "sinto.yaml",
+            "merge_sc_bams": "pygenometracks.yaml",
+            "coverage_sc": "pygenometracks.yaml",
+            "igv_report": "igv_reports.yaml",
+            "env_export_pygenometracks": "pygenometracks.yaml",
+            "env_export_sinto": "sinto.yaml",
+            "env_export_igv_reports": "igv_reports.yaml",
+        }
+        for rule, env in expected_env.items():
+            self.assertEqual(rules[rule]["environment"]["conda"], f"envs/{env}", rule)
+            self.assertTrue((ROOT / "envs" / env).is_file(), env)
+        for name, rule in rules.items():
+            for entry in rule.get("expand_inputs", []):
+                for var, ref in entry.get("variables", {}).items():
+                    self.assertNotEqual(ref, "config.samples_list",
+                                        f"{name} expands over derived samples_list")
+        for name in ("plot_tracks", "ucsc_hub", "igv_report"):
+            refs = [v for e in rules[name]["expand_inputs"]
+                    for v in e["variables"].values()]
+            self.assertIn("config.samples_cohort", refs, name)
+            self.assertIn("config.sc_groups", refs, name)
+        self.assertIn({"pair_id": "Tmem26", "experiment": "Tmem26"}, wf["pairs"])
+        self.assertIn({"pair_id": "chr1-1000-2000", "experiment": "chr1-1000-2000"},
+                      wf["pairs"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

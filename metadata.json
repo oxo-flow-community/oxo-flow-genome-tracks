@@ -2,8 +2,38 @@
   "name": "oxo-flow-genome-tracks",
   "title": "Genome browser tracks: coverage, gene plots and UCSC hub",
   "origin": "port",
-  "rating": "live-verified",
+  "rating": "verified",
   "engine": "snakemake",
+  "verification": {
+    "coverage": "default-path",
+    "summary": "Default bulk path and the original single-stage single-cell chain were live-verified on tx-ubuntu (2026-08-23). The current workflow is additionally covered by executed local/CI fixture and stub rule-shell tests (test/run_rules.py, test/test_scripts.py), including the gated plot_tracks, make_bed/igv_report and env_export branches with failure/rerun injection. The refactored two-stage sc split and the opt-in branches have NOT been re-run live with real sinto/gtracks/igv-reports/conda envs.",
+    "default_path_live_verified": [
+      "merge_bams", "coverage", "annotate_genes", "ucsc_hub",
+      "annot_export", "gene_list_export", "config_export"
+    ],
+    "single_cell_live_verified_original_single_stage_only": [
+      "split_sc_bam (original single-stage)", "merge_sc_bams", "coverage_sc"
+    ],
+    "executed_with_stubs_or_fixtures": [
+      "plot_tracks (plot_enabled=true, gtracks stub, real gene Tmem26 + region annotation)",
+      "make_bed (real awk fixture output)",
+      "igv_report (create_report stub, success/failure/rerun/mutation checks)",
+      "split_sc_bam_sinto + split_sc_bam (sinto/samtools stubs)",
+      "env_export_pygenometracks + env_export_sinto + env_export_igv_reports (conda stub, shell only)"
+    ],
+    "not_live_verified": [
+      "two-stage split_sc_bam_sinto -> split_sc_bam with real sinto",
+      "plot_tracks with real gtracks/pyGenomeTracks",
+      "igv_report with the real igv-reports env (envs/igv_reports.yaml not built)",
+      "env_export_* against real built conda envs"
+    ],
+    "env_solve_check": {
+      "method": "CONDA_SUBDIR=linux-64 CONDA_OVERRIDE_GLIBC=2.17 conda create --dry-run; test/check_env_solve.py (2026-12-19)",
+      "igv_reports.yaml": "56 packages (igv-reports 1.14.1, python 3.8.19, pysam 0.22.0, libzlib 1.2.13)",
+      "pygenometracks.yaml": "182 packages (samtools 1.19.2, python 3.10.13, deeptools 3.5.5, pygenometracks 3.8, pip 24.0)",
+      "sinto.yaml": "85 packages (sinto 0.10.0, samtools 1.18, setuptools 80.9.0, python 3.10.8, pysam 0.20.0, openssl 1.1.1w)"
+    }
+  },
   "source": {
     "repo": "epigen/genome_tracks",
     "url": "https://github.com/epigen/genome_tracks",
@@ -18,7 +48,7 @@
   "excluded": [],
   "rule_count": 17,
   "tools": ["samtools", "deeptools", "pygenometracks", "gtracks", "sinto", "igv-reports"],
-  "description": "Merge BAM files per experimental group with samtools, compute normalized bigWig coverage with deepTools bamCoverage (RPGC by default), plot isoform-aware per-gene and per-region genome tracks with gtracks/pyGenomeTracks, and publish a UCSC genome browser track hub — end-to-end track generation for RNA-seq, ATAC-seq and other aligned BAM data, plus the single-cell branch (sinto per-cell-barcode splitting of sc BAMs into per-group BAMs), an opt-in IGV report of all merged BAMs over the annotated gene regions, and opt-in conda environment export rules (env_export_*, conda env export).",
+  "description": "Merge BAM files per experimental group with samtools, compute normalized bigWig coverage with deepTools bamCoverage (RPGC by default), plot isoform-aware per-gene and per-region genome tracks with gtracks/pyGenomeTracks, and publish a UCSC genome browser track hub — end-to-end track generation for RNA-seq, ATAC-seq and other aligned BAM data, plus the single-cell branch (sinto per-cell-barcode splitting of sc BAMs into per-group BAMs), an opt-in IGV report of all merged BAMs over the annotated gene regions (DRAFT env, stub-tested), and opt-in conda environment export rules (env_export_*, conda env export; DRAFT, stub-tested).",
   "installation": {
     "engine": "oxo-flow >= 0.12.0",
     "toolchain": "conda envs — pinned",
@@ -26,10 +56,10 @@
       "BAM files per group at <bam_dir>/<group>/*.bam (aligned/mapped data, e.g. RNA-seq or ATAC-seq; input BAMs need no index — merge_bams produces merged, indexed BAMs)",
       "sample annotation CSV with a group column (sample_annotation; group values drive merge/coverage/hub fan-out)",
       "gene list CSV with gene_region,ymax columns (gene_list; gene symbols or chr:start-end regions)",
-      "12-column genome BED for gene annotation (genome_bed, e.g. ref.bed.gz); no genome FASTA or annotation GTF required",
+      "genome BED for gene annotation (genome_bed, plain or gzipped; 12-column UCSC layout expected, e.g. ref.bed.gz; header/blank lines skipped, malformed rows fail clearly); no genome FASTA or annotation GTF required",
       "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group",
       "compute: up to 4 CPUs / 4 GB per rule (samtools merge, bamCoverage and sinto filterbarcodes at threads=4/4000M); helper rules and the per-group split_sc_bam publisher need 1 CPU / 1 GB; igv_report is fixed at the upstream 8000 MB minimum",
-      "conda/mamba to build the pinned environments (samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, gtracks 1.12.6, sinto 0.10.0; igv-reports 1.14.1 / python 3.8 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
+      "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, gtracks 1.12.6; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
       "disk: results/ for merged BAMs, bigWigs, track plots, the UCSC hub, single-cell split staging (sc_sinto/) and the IGV report"
     ]
   },
