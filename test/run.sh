@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OXO=${OXO:-oxo-flow}
+TMPOXO=$(mktemp -d "${TMPDIR:-/tmp}/oxo-genome-tracks.XXXXXX")
+trap 'rm -rf "$TMPOXO"' EXIT
 
 # Print one rule instance's block from an `oxo-flow debug` dump.
 rule_block() {
@@ -67,12 +69,17 @@ print("metadata.json: {} rules, scope matches rule names".format(len(rule_names)
 PY
 
 echo "==> dry-run with default config"
-# Engine headline wording changed in oxo-flow 0.20.1 (Traitome/oxo-flow#432):
-# the old "DAG: (dry-run) N rules would execute" became
-# "Plan: would run: N | skip: M | completed: K". Accept either so CI passes
-# with both the latest release and older pins.
-"$OXO" dry-run main.oxoflow --samples first:1 > /tmp/oxo-dryrun-$$.txt 2>&1
-grep -qE "would (execute|run)" /tmp/oxo-dryrun-$$.txt
+"$OXO" dry-run main.oxoflow --samples first:1 > "$TMPOXO/dryrun.txt" 2>&1
+grep -qE "would (execute|run)" "$TMPOXO/dryrun.txt"
+
+echo "==> dry-run: track inputs never expand over the derived samples_list/pair IDs"
+"$OXO" dry-run main.oxoflow > "$TMPOXO/dryrun-full.txt" 2>&1
+if grep -qE 'bigWigs/chr1-1000-2000\.bw|merged_bams/chr1-1000-2000\.bam' "$TMPOXO/dryrun-full.txt"; then
+  echo "pair ID leaked into track inputs"; exit 1
+fi
+if grep -q "workflow-level inputs missing" "$TMPOXO/dryrun-full.txt"; then
+  echo "workflow-level missing inputs on default plan"; exit 1
+fi
 
 echo "==> dry-run: single-cell path active (fixture default sc_enabled = true)"
 for inst in split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
@@ -80,63 +87,94 @@ for inst in split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
             split_sc_bam_sc_sample_sc2_sc_group_g1 split_sc_bam_sc_sample_sc2_sc_group_g2 \
             merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
             coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
-  grep -q "$inst" /tmp/oxo-dryrun-$$.txt || { echo "missing sc instance: $inst"; exit 1; }
+  grep -q "$inst" "$TMPOXO/dryrun-full.txt" || { echo "missing sc instance: $inst"; exit 1; }
 done
 
-echo "==> dry-run: sc_enabled = false skips the whole single-cell chain"
-"$OXO" dry-run main.oxoflow sc_enabled=false > /tmp/oxo-nosc-dryrun-$$.txt 2>&1
+echo "==> dry-run: sc_enabled = false sc_groups= skips the sc chain cleanly"
+"$OXO" dry-run main.oxoflow sc_enabled=false sc_groups= > "$TMPOXO/nosc.txt" 2>&1
 for inst in split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
             split_sc_bam_sc_sample_sc1_sc_group_g1 split_sc_bam_sc_sample_sc1_sc_group_g2 \
             split_sc_bam_sc_sample_sc2_sc_group_g1 split_sc_bam_sc_sample_sc2_sc_group_g2 \
             merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
             coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
-  grep -q "$inst  \[skip: when condition false\]" /tmp/oxo-nosc-dryrun-$$.txt || { echo "$inst not skipped with sc_enabled=false"; exit 1; }
+  grep -q "$inst  \[skip: when condition false\]" "$TMPOXO/nosc.txt" || { echo "$inst not skipped with sc_enabled=false"; exit 1; }
 done
-if grep -E 'split_sc_bam|merge_sc_bams|coverage_sc' /tmp/oxo-nosc-dryrun-$$.txt | grep -q '\[run:'; then
+if grep -E 'split_sc_bam|merge_sc_bams|coverage_sc' "$TMPOXO/nosc.txt" | grep -q '\[run:'; then
   echo "sc rule still running with sc_enabled=false"; exit 1
+fi
+if grep -qE '^\s+input .*: .*/(g1|g2)\.(bw|bam)' "$TMPOXO/nosc.txt"; then
+  echo "track consumers still require sc inputs with sc_enabled=false sc_groups="; exit 1
+fi
+
+echo "==> dry-run: plot_tracks opt-in (plot_enabled=true) runs both gene + region pairs"
+"$OXO" dry-run main.oxoflow plot_enabled=true > "$TMPOXO/plot-dryrun.txt" 2>&1
+grep -q "plot_tracks_Tmem26  \[run:" "$TMPOXO/plot-dryrun.txt" || { echo "plot_tracks_Tmem26 not in plot run"; exit 1; }
+grep -q "plot_tracks_chr1-1000-2000  \[run:" "$TMPOXO/plot-dryrun.txt" || { echo "plot_tracks_chr1-1000-2000 not in plot run"; exit 1; }
+if grep -qE 'bigWigs/chr1-1000-2000\.bw' "$TMPOXO/plot-dryrun.txt"; then
+  echo "plot_tracks requests pair bigWig"; exit 1
+fi
+
+echo "==> dry-run: plot_tracks gated off by default"
+for inst in plot_tracks_Tmem26 plot_tracks_chr1-1000-2000; do
+  grep -q "$inst  \[skip: when condition false\]" "$TMPOXO/dryrun-full.txt" || { echo "$inst not skipped by default"; exit 1; }
+done
+
+echo "==> dry-run: plot_enabled=true with sc_enabled=false sc_groups= uses bulk groups only"
+"$OXO" dry-run main.oxoflow plot_enabled=true sc_enabled=false sc_groups= > "$TMPOXO/plot-nosc.txt" 2>&1
+grep -q "plot_tracks_Tmem26  \[run:" "$TMPOXO/plot-nosc.txt" || { echo "plot_tracks_Tmem26 not running without sc"; exit 1; }
+if grep -qE 'input .*: .*/(g1|g2)\.(bw|bam)' "$TMPOXO/plot-nosc.txt"; then
+  echo "plot without sc still requires sc inputs"; exit 1
 fi
 
 echo "==> dry-run: IGV rules deactivated by default (upstream parity)"
-grep -q "make_bed  \[skip: when condition false\]" /tmp/oxo-dryrun-$$.txt || { echo "make_bed not skipped by default"; exit 1; }
-grep -q "igv_report  \[skip: when condition false\]" /tmp/oxo-dryrun-$$.txt || { echo "igv_report not skipped by default"; exit 1; }
+grep -q "make_bed  \[skip: when condition false\]" "$TMPOXO/dryrun-full.txt" || { echo "make_bed not skipped by default"; exit 1; }
+grep -q "igv_report  \[skip: when condition false\]" "$TMPOXO/dryrun-full.txt" || { echo "igv_report not skipped by default"; exit 1; }
 
 echo "==> dry-run: env_export rules skipped by default (opt-in, default graph unchanged)"
 for inst in env_export_pygenometracks env_export_sinto env_export_igv_reports; do
-  grep -q "$inst  \[skip: when condition false\]" /tmp/oxo-dryrun-$$.txt || { echo "$inst not skipped by default"; exit 1; }
+  grep -q "$inst  \[skip: when condition false\]" "$TMPOXO/dryrun-full.txt" || { echo "$inst not skipped by default"; exit 1; }
 done
 
 echo "==> dry-run: IGV path opt-in (igv_report_enabled = true, -t igv_report)"
-"$OXO" dry-run main.oxoflow -t igv_report igv_report_enabled=true > /tmp/oxo-igv-dryrun-$$.txt 2>&1
-grep -q "make_bed  \[run:" /tmp/oxo-igv-dryrun-$$.txt || { echo "make_bed not in igv run"; exit 1; }
-grep -q "igv_report  \[run:" /tmp/oxo-igv-dryrun-$$.txt || { echo "igv_report not in igv run"; exit 1; }
+"$OXO" dry-run main.oxoflow -t igv_report igv_report_enabled=true > "$TMPOXO/igv-dryrun.txt" 2>&1
+grep -q "make_bed  \[run:" "$TMPOXO/igv-dryrun.txt" || { echo "make_bed not in igv run"; exit 1; }
+grep -q "igv_report  \[run:" "$TMPOXO/igv-dryrun.txt" || { echo "igv_report not in igv run"; exit 1; }
+grep -qE 'merged_bams/(g1|g2|treated|untreated)\.bam' "$TMPOXO/igv-dryrun.txt" || { echo "igv_report missing track groups"; exit 1; }
+if grep -qE 'merged_bams/chr1-1000-2000\.bam' "$TMPOXO/igv-dryrun.txt"; then
+  echo "igv_report requests pair BAM"; exit 1
+fi
 
 echo "==> dry-run: env_export path opt-in (env_export_enabled = true, -t env_export_pygenometracks)"
-"$OXO" dry-run main.oxoflow -t env_export_pygenometracks env_export_enabled=true > /tmp/oxo-env-dryrun-$$.txt 2>&1
-grep -q "env_export_pygenometracks  \[run:" /tmp/oxo-env-dryrun-$$.txt || { echo "env_export_pygenometracks not in env run"; exit 1; }
+"$OXO" dry-run main.oxoflow -t env_export_pygenometracks env_export_enabled=true > "$TMPOXO/env-dryrun.txt" 2>&1
+grep -q "env_export_pygenometracks  \[run:" "$TMPOXO/env-dryrun.txt" || { echo "env_export_pygenometracks not in env run"; exit 1; }
 
 echo "==> debug: expanded commands contain no literal {wildcards}"
-"$OXO" debug main.oxoflow > /tmp/oxo-debug-$$.txt 2>&1
-grep -qE '\{(sample|pair_id|sc_sample|sc_group|config\.)' /tmp/oxo-debug-$$.txt && { echo "unexpanded wildcards in debug output"; exit 1; } || true
+"$OXO" debug main.oxoflow > "$TMPOXO/debug.txt" 2>&1
+grep -qE '\{(sample|pair_id|sc_sample|sc_group|config\.)' "$TMPOXO/debug.txt" && { echo "unexpanded wildcards in debug output"; exit 1; } || true
+if grep -qE '\{\{|\}\}' "$TMPOXO/debug.txt"; then
+  echo "double braces in rendered shell output"; exit 1
+fi
 
 echo "==> debug: every ported rule instance present"
 for inst in merge_bams_cohort_untreated merge_bams_cohort_treated \
             coverage_cohort_untreated coverage_cohort_treated \
-            plot_tracks_chr1-1000-2000 ucsc_hub \
+            plot_tracks_Tmem26 plot_tracks_chr1-1000-2000 ucsc_hub \
             split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
             split_sc_bam_sc_sample_sc1_sc_group_g1 split_sc_bam_sc_sample_sc1_sc_group_g2 \
             split_sc_bam_sc_sample_sc2_sc_group_g1 split_sc_bam_sc_sample_sc2_sc_group_g2 \
             merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
             coverage_sc_sc_group_g1 coverage_sc_sc_group_g2 \
             annotate_genes annot_export gene_list_export config_export \
+            make_bed igv_report \
             env_export_pygenometracks env_export_sinto env_export_igv_reports; do
-  grep -q "$inst" /tmp/oxo-debug-$$.txt || { echo "missing instance: $inst"; exit 1; }
+  grep -q "$inst" "$TMPOXO/debug.txt" || { echo "missing instance: $inst"; exit 1; }
 done
 
 echo "==> debug: single-cell split runs sinto ONCE per sample (no per-group race)"
-sinto_hits=$(grep -c '^sinto filterbarcodes ' /tmp/oxo-debug-$$.txt || true)
+sinto_hits=$(grep -c '^sinto filterbarcodes ' "$TMPOXO/debug.txt" || true)
 [ "$sinto_hits" -eq 2 ] || { echo "expected 2 sinto invocations (one per sc_sample), found $sinto_hits"; exit 1; }
 for s in sc1 sc2; do
-  block=$(rule_block "split_sc_bam_sinto_sc_sample_$s" /tmp/oxo-debug-$$.txt)
+  block=$(rule_block "split_sc_bam_sinto_sc_sample_$s" "$TMPOXO/debug.txt")
   printf '%s\n' "$block" | grep -Fq "outdir=results/genome_tracks/sc_sinto/$s/" || { echo "staging $s missing per-sample outdir"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'sinto filterbarcodes' || { echo "staging $s missing sinto"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'samtools index "$outdir/_stage/input.bam"' || { echo "staging $s does not index its staged input once"; exit 1; }
@@ -147,31 +185,79 @@ for pair in sc1_g1 sc1_g2 sc2_g1 sc2_g2; do
   sample=${pair%%_*}
   group=${pair##*_}
   inst="split_sc_bam_sc_sample_${sample}_sc_group_${group}"
-  block=$(rule_block "$inst" /tmp/oxo-debug-$$.txt)
+  block=$(rule_block "$inst" "$TMPOXO/debug.txt")
   if printf '%s\n' "$block" | grep -Fq 'sinto filterbarcodes'; then echo "$inst still runs sinto"; exit 1; fi
   if printf '%s\n' "$block" | grep -Fq 'samtools index'; then echo "$inst still indexes the input BAM"; exit 1; fi
   printf '%s\n' "$block" | grep -Fq "Outputs: [\"results/genome_tracks/sc_bams/$sample/$group.bam\"]" || { echo "$inst output contract changed"; exit 1; }
   printf '%s\n' "$block" | grep -Fq "stage=results/genome_tracks/sc_sinto/$sample/" || { echo "$inst does not read its sample staging dir"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'samtools quickcheck "$out"' || { echo "$inst does not validate its published BAM"; exit 1; }
 done
-if grep -Fq 'samtools index test/fixtures/sc_bams' /tmp/oxo-debug-$$.txt; then
+if grep -Fq 'samtools index test/fixtures/sc_bams' "$TMPOXO/debug.txt"; then
   echo "input fixture BAM indexed in place"; exit 1
 fi
-grep -Fq 'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g1.bam' /tmp/oxo-debug-$$.txt || { echo "merge_sc_bams g1 input contract changed"; exit 1; }
-grep -Fq 'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g2.bam' /tmp/oxo-debug-$$.txt || { echo "merge_sc_bams g2 input contract changed"; exit 1; }
+grep -Fq 'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g1.bam' "$TMPOXO/debug.txt" || { echo "merge_sc_bams g1 input contract changed"; exit 1; }
+grep -Fq 'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g2.bam' "$TMPOXO/debug.txt" || { echo "merge_sc_bams g2 input contract changed"; exit 1; }
 
 echo "==> debug: merge shells fail fast, clear stale outputs and validate"
 for r in merge_bams_cohort_untreated merge_bams_cohort_treated \
          merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2; do
-  block=$(rule_block "$r" /tmp/oxo-debug-$$.txt)
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
   for pat in 'set -euo pipefail' 'rm -f "$out" "$out.bai"' 'samtools quickcheck "$out"' \
              'samtools index -@ 4 -b "$out"' '[ -s "$out.bai" ]'; do
     printf '%s\n' "$block" | grep -Fq "$pat" || { echo "$r missing strict shell step: $pat"; exit 1; }
   done
 done
 
-echo "==> debug: IGV shell renders the sc + bulk track list (igv_report_enabled = true)"
-"$OXO" debug main.oxoflow -r igv_report > /tmp/oxo-igv-debug-$$.txt 2>&1
-grep -q "create_report results/genome_tracks/genes.bed --genome mm10 --tracks" /tmp/oxo-igv-debug-$$.txt || { echo "igv_report shell not rendered"; exit 1; }
+echo "==> debug: coverage shells are strict, clear stale outputs and validate"
+for r in coverage_cohort_untreated coverage_cohort_treated \
+         coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  for pat in 'set -euo pipefail' 'rm -f "$out" "$log"' \
+             'if ! bamCoverage --bam' '[ -s "$out" ]'; do
+    printf '%s\n' "$block" | grep -Fq "$pat" || { echo "$r missing fail-closed step: $pat"; exit 1; }
+  done
+done
+
+echo "==> debug: plot_tracks uses bulk+sc track groups, never derived samples_list"
+plot_block=$(rule_block "plot_tracks_Tmem26" "$TMPOXO/debug.txt")
+printf '%s\n' "$plot_block" | grep -Fq 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "plot_tracks group source changed"; exit 1; }
+printf '%s\n' "$plot_block" | grep -Fq -- '--color-palette "${palette[@]}"' || { echo "plot_tracks palette args changed"; exit 1; }
+printf '%s\n' "$plot_block" | grep -Fq 'missing/empty bigWig for track group' || { echo "plot_tracks missing bigWig guard"; exit 1; }
+if printf '%s\n' "$plot_block" | grep -Fq 'samples_list'; then echo "plot_tracks still uses samples_list"; exit 1; fi
+if printf '%s\n' "$plot_block" | grep -Fq 'bigWigs/chr1-1000-2000.bw'; then echo "plot_tracks asks for pair bigWig"; exit 1; fi
+
+echo "==> debug: ucsc_hub uses bulk+sc track groups and clears stale outputs"
+ucsc_block=$(rule_block "ucsc_hub" "$TMPOXO/debug.txt")
+printf '%s\n' "$ucsc_block" | grep -Fq 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "ucsc_hub group source changed"; exit 1; }
+printf '%s\n' "$ucsc_block" | grep -Fq -- '--groups "$groups"' || { echo "ucsc_hub groups argument changed"; exit 1; }
+printf '%s\n' "$ucsc_block" | grep -Fq 'rm -f "$hubdir/genomes.txt"' || { echo "ucsc_hub missing stale output clear"; exit 1; }
+if printf '%s\n' "$ucsc_block" | grep -Fq 'samples_list'; then echo "ucsc_hub still uses samples_list"; exit 1; fi
+
+echo "==> debug: IGV + make_bed shells render track groups, strict mode, no stale masking"
+igv_block=$(rule_block "igv_report" "$TMPOXO/debug.txt")
+for pat in 'set -euo pipefail' 'rm -f "$out" "$out.tmp"' \
+           'create_report "$bed" --genome mm10 --tracks "${bam_args[@]}" --output "$out"' \
+           "grep -qi '<html'"; do
+  printf '%s\n' "$igv_block" | grep -Fq "$pat" || { echo "igv_report missing fail-closed step: $pat"; exit 1; }
+done
+printf '%s\n' "$igv_block" | grep -Fq 'results/genome_tracks/merged_bams/untreated.bam results/genome_tracks/merged_bams/treated.bam results/genome_tracks/merged_bams/g1.bam results/genome_tracks/merged_bams/g2.bam' || { echo "igv_report track input list changed"; exit 1; }
+if printf '%s\n' "$igv_block" | grep -Fq 'chr1-1000-2000'; then echo "igv_report requests pair BAM"; exit 1; fi
+bed_block=$(rule_block "make_bed" "$TMPOXO/debug.txt")
+printf '%s\n' "$bed_block" | grep -Fq 'NF >= 4' || { echo "make_bed malformed-row projection"; exit 1; }
+printf '%s\n' "$bed_block" | grep -Fq 'NF != 4' || { echo "make_bed missing BED4 validation"; exit 1; }
+
+echo "==> debug: env_export shells clear stale output and validate"
+for r in env_export_pygenometracks env_export_sinto env_export_igv_reports; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  for pat in 'set -euo pipefail' 'rm -f "$out"' 'conda env export > "$out"' "grep -q '^name:'"; do
+    printf '%s\n' "$block" | grep -Fq "$pat" || { echo "$r missing fail-closed step: $pat"; exit 1; }
+  done
+done
+
+echo "==> unit/audit tests (annotate_genes, ucsc_hub, export_config, env pins, metadata)"
+python3 -B -m unittest discover -s test -p 'test_*.py' -v
+
+echo "==> execute rendered rule shells with deterministic stubs + mutation checks"
+OXO="$OXO" python3 -B test/run_rules.py
 
 echo "PASS"

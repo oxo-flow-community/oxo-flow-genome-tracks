@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Execute rendered rule shells with deterministic stubs (no cluster/conda).
+
+The script reads `oxo-flow debug main.oxoflow`, runs selected rule shells in a
+private scratch directory (scripts/fixtures symlinked read-only) with stub
+samtools/bamCoverage/gtracks/create_report/sinto/conda on PATH, asserts
+numeric outputs, failure/rerun behavior, and mutation sensitivity of the
+key fixes. Real bioinformatics tools are NOT installed or exercised here;
+the harness is labeled as stub-executed evidence, not a live-tool run.
+"""
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OXO = os.environ.get("OXO", "oxo-flow")
+
+STUB_SOURCE = r'''#!/usr/bin/env python3
+import json, os, re, struct, sys
+TOOL = os.path.basename(sys.argv[0])
+ARGV = sys.argv[1:]
+
+def log(**extra):
+    path = os.environ.get("STUB_LOG")
+    if path:
+        rec = {"tool": TOOL, "argv": ARGV}
+        rec.update(extra)
+        with open(path, "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+
+def env_flag(name):
+    return os.environ.get(name, "") == "1"
+
+def should_fail(op=""):
+    tool = os.environ.get("STUB_FAIL_TOOL", "")
+    exact = os.environ.get("STUB_FAIL_OP", "")
+    return tool == TOOL and (not exact or exact == op)
+
+def die(msg, code=2):
+    print("stub {}: {}".format(TOOL, msg), file=sys.stderr)
+    sys.exit(code)
+
+def opt_value(argv, name):
+    i = argv.index(name)
+    return argv[i + 1]
+
+def write_file(path, data):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+if TOOL == "samtools":
+    op = ARGV[0] if ARGV else ""
+    log(op=op)
+    if should_fail(op):
+        die("injected failure", 3)
+    if op == "merge":
+        i = 1
+        while i < len(ARGV):
+            if ARGV[i] == "-@":
+                i += 2
+            elif ARGV[i].startswith("-"):
+                i += 1
+            else:
+                break
+        if i + 1 > len(ARGV):
+            die("merge missing output")
+        out, inputs = ARGV[i], ARGV[i + 1:]
+        if not inputs:
+            die("merge with no inputs")
+        chunks = []
+        for path in inputs:
+            if not os.path.isfile(path):
+                die("missing input " + path)
+            chunks.append(open(path, "rb").read())
+        write_file(out, b"BAMSTUB\n" + b"".join(chunks))
+        print("stub merge {} inputs -> {}".format(len(inputs), out))
+    elif op == "index":
+        i = 1
+        target = None
+        while i < len(ARGV):
+            if ARGV[i] == "-@":
+                i += 2
+            elif ARGV[i] == "-b":
+                i += 1
+            else:
+                target = ARGV[i]
+                i += 1
+        if not target or not os.path.isfile(target):
+            die("index target missing")
+        write_file(target + ".bai", b"BAISTUB\n")
+    elif op == "quickcheck":
+        target = ARGV[-1] if ARGV else ""
+        if not (os.path.isfile(target) and os.path.getsize(target) > 0):
+            die("quickcheck failed for " + target, 1)
+    elif op == "view":
+        if "-H" in ARGV:
+            target = ARGV[ARGV.index("-H") + 1]
+            if not os.path.isfile(target):
+                die("view -H missing " + target)
+            print("@HD\tVN:1.6\tSO:coordinate")
+        else:
+            out = opt_value(ARGV, "-o")
+            data = sys.stdin.buffer.read()
+            log(stdin_bytes=len(data))
+            write_file(out, b"BAMSTUB_VIEW\n" + data)
+    else:
+        die("unsupported samtools op " + op)
+
+elif TOOL == "bamCoverage":
+    if should_fail():
+        die("injected failure", 4)
+    bam = opt_value(ARGV, "--bam")
+    out = opt_value(ARGV, "-o")
+    if not os.path.isfile(bam):
+        die("missing bam " + bam)
+    log(bam=bam, out=out)
+    if env_flag("STUB_EMPTY_BIGWIG"):
+        sys.exit(0)
+    write_file(out, struct.pack("<I", 0x888FFC26) + b"bigWig-stub")
+    print("bamCoverage stub processed " + bam)
+
+elif TOOL == "gtracks":
+    if should_fail():
+        die("injected failure", 5)
+    if "--genes" not in ARGV:
+        die("missing --genes")
+    gi = ARGV.index("--genes")
+    pos = ARGV[:gi]
+    opts = ARGV[gi:]
+    if len(pos) < 3:
+        die("gtracks needs coords, >=1 bigWig, output")
+    coords, bws, out = pos[0], pos[1:-1], pos[-1]
+    if not re.fullmatch(r"[^:]+:[0-9]+-[0-9]+", coords):
+        die("bad coordinates " + coords)
+    for bw in bws:
+        if not (os.path.isfile(bw) and os.path.getsize(bw) > 0):
+            die("missing/empty bigWig " + bw)
+    genes = opts[opts.index("--genes") + 1]
+    if not os.path.isfile(genes):
+        die("missing --genes file " + genes)
+    def opt(name):
+        return opts[opts.index(name) + 1] if name in opts else None
+    colors = []
+    if "--color-palette" in opts:
+        ci = opts.index("--color-palette") + 1
+        while ci < len(opts) and not opts[ci].startswith("--"):
+            colors.append(opts[ci])
+            ci += 1
+    for c in colors:
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", c):
+            die("bad color argument " + repr(c))
+    if len(colors) != len(bws):
+        die("color count {} != bigWig count {}".format(len(colors), len(bws)))
+    maxval = opt("--max")
+    rec = dict(coords=coords, bws=bws, out=out, genes=genes,
+               gene_rows=opt("--gene-rows"), genes_height=opt("--genes-height"),
+               x_axis=opt("--x-axis"), width=opt("--width"), max=maxval,
+               colors=colors)
+    log(**rec)
+    if env_flag("STUB_EMPTY_PLOT"):
+        sys.exit(0)
+    write_file(out, ("%PDF-1.4\n" + json.dumps(rec, sort_keys=True) + "\n").encode())
+
+elif TOOL == "create_report":
+    if should_fail():
+        die("injected failure", 6)
+    bed = ARGV[0]
+    genome = opt_value(ARGV, "--genome")
+    oi = ARGV.index("--output")
+    out = ARGV[oi + 1]
+    ti = ARGV.index("--tracks") + 1
+    tracks = ARGV[ti:oi]
+    if not (os.path.isfile(bed) and os.path.getsize(bed) > 0):
+        die("missing bed " + bed)
+    if not tracks:
+        die("no tracks")
+    for t in tracks:
+        if not (os.path.isfile(t) and os.path.getsize(t) > 0):
+            die("missing/empty track " + t)
+    log(bed=bed, genome=genome, tracks=tracks, out=out)
+    if env_flag("STUB_CREATE_REPORT_EMPTY"):
+        sys.exit(0)
+    html = (
+        "<!DOCTYPE html><html><body>"
+        '<label for="collapsible" class="lbl-toggle">Variants</label>'
+        '<div data-tracks="{}">{}</div></body></html>\n'.format(
+            len(tracks), "|".join(tracks))
+    )
+    write_file(out, html.encode())
+
+elif TOOL == "sinto":
+    op = ARGV[0] if ARGV else ""
+    if should_fail(op):
+        die("injected failure", 7)
+    if op != "filterbarcodes":
+        die("unsupported sinto op " + op)
+    bam = opt_value(ARGV, "-b")
+    meta = opt_value(ARGV, "-c")
+    outdir = opt_value(ARGV, "--outdir")
+    counts = {}
+    with open(meta) as fh:
+        for line in fh:
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) >= 2 and fields[1]:
+                counts[fields[1]] = counts.get(fields[1], 0) + 1
+    log(op=op, bam=bam, meta=meta, outdir=outdir, counts=counts)
+    os.makedirs(outdir, exist_ok=True)
+    for group, count in sorted(counts.items()):
+        write_file(os.path.join(outdir, group + ".bam"),
+                   "SINTO_BAM {} {}\n".format(group, count).encode())
+
+elif TOOL == "conda":
+    log()
+    if should_fail():
+        die("injected failure", 8)
+    if ARGV[:2] != ["env", "export"]:
+        die("unsupported conda op " + " ".join(ARGV))
+    if env_flag("STUB_CONDA_EMPTY"):
+        sys.exit(0)
+    print("name: {}\nchannels:\n  - conda-forge\ndependencies:\n  - python=3.10.13".format(
+        os.environ.get("STUB_CONDA_NAME", "stub-env")))
+
+else:
+    die("unknown stub tool " + TOOL)
+'''
+
+
+def run(cmd, **kwargs):
+    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+
+
+def parse_debug(text):
+    blocks = {}
+    chunks = re.split(r"^── Rule: (.+?) ──\s*$", text, flags=re.M)
+    # chunks: [preamble, name1, body1, name2, body2, ...]
+    for i in range(1, len(chunks), 2):
+        name, body = chunks[i].strip(), chunks[i + 1]
+        marker = "  Shell (expanded): "
+        if marker not in body:
+            continue
+        shell = body.split(marker, 1)[1]
+        dep = re.search(r"^  Dependencies: ", shell, flags=re.M)
+        if dep:
+            shell = shell[: dep.start()]
+        blocks[name] = shell.rstrip("\n")
+    return blocks
+
+
+def line_starting(text, prefix):
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return line
+    raise AssertionError("missing line with prefix: " + prefix)
+
+
+class Harness:
+    def __init__(self, shells, scratch):
+        self.shells = shells
+        self.scratch = scratch
+        self.log_path = scratch / "stub.log"
+        self.bin = scratch / "bin"
+        self.bin.mkdir()
+        stub = self.bin / "stub_tool.py"
+        stub.write_text(STUB_SOURCE)
+        stub.chmod(0o755)
+        for tool in ("samtools", "bamCoverage", "gtracks", "create_report",
+                     "sinto", "conda"):
+            (self.bin / tool).symlink_to(stub)
+        self.base_env = os.environ.copy()
+        self.base_env["PATH"] = str(self.bin) + os.pathsep + self.base_env["PATH"]
+        self.base_env["STUB_LOG"] = str(self.log_path)
+        self.base_env["LC_ALL"] = "C"
+
+    def reset_log(self):
+        if self.log_path.exists():
+            self.log_path.unlink()
+
+    def read_log(self):
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text().splitlines() if line]
+
+    def run_shell(self, name, shell=None, expect=0, extra_env=None):
+        shell = self.shells[name] if shell is None else shell
+        env = dict(self.base_env)
+        if extra_env:
+            env.update(extra_env)
+        proc = run(["bash", "-c", shell], cwd=self.scratch, env=env)
+        if expect is not None and proc.returncode != expect:
+            raise AssertionError(
+                "rule {} expected exit {}, got {}\nstdout:\n{}\nstderr:\n{}".format(
+                    name, expect, proc.returncode, proc.stdout, proc.stderr))
+        return proc
+
+    def check_file(self, rel, nonempty=True):
+        path = self.scratch / rel
+        if not path.is_file():
+            raise AssertionError("missing output " + rel)
+        if nonempty and path.stat().st_size == 0:
+            raise AssertionError("empty output " + rel)
+        return path
+
+
+def assert_raises_assertion(fn, label):
+    try:
+        fn()
+    except AssertionError:
+        return
+    raise AssertionError("mutation was NOT detected: " + label)
+
+
+def main():
+    proc = run([OXO, "debug", "main.oxoflow"], cwd=ROOT)
+    debug_text = proc.stdout + proc.stderr
+    if proc.returncode != 0:
+        raise SystemExit("oxo-flow debug failed:\n" + debug_text)
+    shells = parse_debug(debug_text)
+    required = [
+        "annot_export", "gene_list_export", "config_export", "annotate_genes",
+        "merge_bams_cohort_untreated", "merge_bams_cohort_treated",
+        "coverage_cohort_untreated", "coverage_cohort_treated",
+        "split_sc_bam_sinto_sc_sample_sc1", "split_sc_bam_sinto_sc_sample_sc2",
+        "split_sc_bam_sc_sample_sc1_sc_group_g1",
+        "split_sc_bam_sc_sample_sc1_sc_group_g2",
+        "split_sc_bam_sc_sample_sc2_sc_group_g1",
+        "split_sc_bam_sc_sample_sc2_sc_group_g2",
+        "merge_sc_bams_sc_group_g1", "merge_sc_bams_sc_group_g2",
+        "coverage_sc_sc_group_g1", "coverage_sc_sc_group_g2",
+        "ucsc_hub", "plot_tracks_Tmem26", "plot_tracks_chr1-1000-2000",
+        "make_bed", "igv_report", "env_export_pygenometracks",
+        "env_export_sinto", "env_export_igv_reports",
+    ]
+    missing = [r for r in required if r not in shells]
+    if missing:
+        raise AssertionError("debug output missing rules: {}".format(missing))
+    for name, shell in shells.items():
+        if "{{" in shell or "}}" in shell:
+            raise AssertionError("double braces in rendered shell for " + name)
+        if "bigWigs/chr1-1000-2000.bw" in shell or "merged_bams/chr1-1000-2000.bam" in shell:
+            raise AssertionError("pair ID leaked into track inputs: " + name)
+
+    scratch = Path(tempfile.mkdtemp(prefix="genome-tracks-rules-"))
+    try:
+        for item in ("scripts", "test", "main.oxoflow"):
+            (scratch / item).symlink_to(ROOT / item)
+        h = Harness(shells, scratch)
+        print("== executed rule shells (stub tools, scratch {})".format(scratch))
+
+        # ---- helper rules (real python3/awk/cp) ----
+        h.run_shell("annot_export")
+        h.check_file("results/genome_tracks/configs/myData_annot.csv")
+        assert (scratch / "results/genome_tracks/configs/myData_annot.csv").read_text() == (
+            ROOT / "test/fixtures/annotation.csv").read_text()
+        (scratch / "results/genome_tracks/configs/gene_list.csv").write_text("STALE\n")
+        h.run_shell("gene_list_export")
+        assert (scratch / "results/genome_tracks/configs/gene_list.csv").read_text() == (
+            ROOT / "test/fixtures/genes.csv").read_text()
+        h.run_shell("config_export")
+        exported = json.loads(h.check_file("results/genome_tracks/configs/myData_config.yaml").read_text())
+        with open(ROOT / "main.oxoflow", "rb") as fh:
+            declared = tomllib.load(fh)["config"]
+        assert exported == declared
+        assert exported["width"] == "20" and exported["base_buffer"] == "2000"
+        assert exported["sc_enabled"] is True and exported["plot_enabled"] is False
+
+        stale_nf = scratch / "results/genome_tracks/genes_not_found.csv"
+        stale_nf.parent.mkdir(parents=True, exist_ok=True)
+        stale_nf.write_text("StaleGene\n")
+        h.run_shell("annotate_genes")
+        annot = h.check_file("results/genome_tracks/genes_annotated.tsv").read_text()
+        assert annot == (
+            "chr1-1000-2000\tchr1\t1000\t2000\t1\t0\n"
+            "Tmem26\tchr1\t98000\t103000\t2\t10\n"
+        ), repr(annot)
+        assert not stale_nf.exists(), "stale genes_not_found.csv not removed"
+
+        # ---- merge_bams: strict + stale clearing + failure injection ----
+        h.reset_log()
+        for inst, n_in in (("merge_bams_cohort_untreated", 2), ("merge_bams_cohort_treated", 1)):
+            h.run_shell(inst)
+            bam = h.check_file("results/genome_tracks/merged_bams/" +
+                               inst.split("_")[-1] + ".bam")
+            h.check_file(str(bam.relative_to(scratch)) + ".bai")
+            merges = [r for r in h.read_log() if r["tool"] == "samtools" and r.get("op") == "merge"]
+            assert len(merges) >= 1
+        merge_inputs = {}
+        for rec in h.read_log():
+            if rec["tool"] == "samtools" and rec.get("op") == "merge":
+                argv = rec["argv"]
+                out = argv[argv.index("-@") + 2]
+                # argv = [merge, -@, N, out, input...]
+                merge_inputs[out] = argv[argv.index("-@") + 3:]
+        assert len(merge_inputs["results/genome_tracks/merged_bams/untreated.bam"]) == 2
+        assert len(merge_inputs["results/genome_tracks/merged_bams/treated.bam"]) == 1
+        stale = scratch / "results/genome_tracks/merged_bams/treated.bam"
+        stale.write_bytes(b"STALE")
+        (scratch / "results/genome_tracks/merged_bams/treated.bam.bai").write_bytes(b"STALE")
+        p = h.run_shell("merge_bams_cohort_treated", expect=None,
+                        extra_env={"STUB_FAIL_TOOL": "samtools", "STUB_FAIL_OP": "merge"})
+        assert p.returncode != 0, "injected samtools merge failure must propagate"
+        assert not stale.exists(), "stale BAM survived a failed merge"
+        assert not (scratch / "results/genome_tracks/merged_bams/treated.bam.bai").exists()
+        h.run_shell("merge_bams_cohort_treated")
+
+        # ---- coverage: magic bytes, stale clearing, fail-closed, mutation ----
+        h.reset_log()
+        for inst, group in (("coverage_cohort_untreated", "untreated"),
+                            ("coverage_cohort_treated", "treated")):
+            h.run_shell(inst)
+            bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))
+            assert bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+            h.check_file("results/genome_tracks/bigWigs/{}.bw.log".format(group))
+        stale = scratch / "results/genome_tracks/bigWigs/untreated.bw"
+        stale_log = scratch / "results/genome_tracks/bigWigs/untreated.bw.log"
+        stale.write_bytes(b"STALE_BW")
+        stale_log.write_text("STALE_LOG\n")
+        p = h.run_shell("coverage_cohort_untreated", expect=None,
+                        extra_env={"STUB_EMPTY_BIGWIG": "1"})
+        assert p.returncode != 0, "empty bigWig must fail closed"
+        assert not stale.exists()
+        assert not stale_log.exists() or stale_log.stat().st_size == 0
+        p = h.run_shell("coverage_cohort_untreated", expect=None,
+                        extra_env={"STUB_FAIL_TOOL": "bamCoverage"})
+        assert p.returncode != 0
+        assert not stale.exists()
+        h.run_shell("coverage_cohort_untreated")
+        # mutation: drop stale removal + non-empty check -> blank-success leaves stale output
+        mut = shells["coverage_cohort_untreated"]
+        mut = mut.replace('rm -f "$out" "$log"', ": # mutation: no stale clear")
+        mut = re.sub(r'^\[ -s "\$out" \].*$', ": # mutation: no validation", mut, flags=re.M)
+        stale.write_bytes(b"STALE_MUT")
+        p = h.run_shell("coverage_cohort_untreated", shell=mut, expect=None,
+                        extra_env={"STUB_EMPTY_BIGWIG": "1"})
+        assert p.returncode == 0 and stale.read_bytes() == b"STALE_MUT", (
+            "coverage mutation should leak stale output")
+        h.run_shell("coverage_cohort_untreated")
+
+        # ---- single-cell chain with stub sinto/samtools ----
+        s1 = scratch / "results/genome_tracks/sc_sinto/sc1"
+        s1.mkdir(parents=True)
+        (s1 / "old.bam").write_text("STALE")
+        (s1 / "old.bai").write_text("STALE")
+        h.reset_log()
+        h.run_shell("split_sc_bam_sinto_sc_sample_sc1")
+        assert not (s1 / "old.bam").exists() and not (s1 / "old.bai").exists()
+        h.check_file("results/genome_tracks/sc_sinto/sc1/_stage/input.bam")
+        h.check_file("results/genome_tracks/sc_sinto/sc1/_stage/input.bam.bai")
+        for g in ("g1", "g2"):
+            h.check_file("results/genome_tracks/sc_sinto/sc1/{}.bam".format(g))
+        recs = h.read_log()
+        assert len([r for r in recs if r["tool"] == "sinto"]) == 1
+        assert not [r for r in recs if r["tool"] == "samtools" and r.get("op") == "view"]
+
+        h.reset_log()
+        h.run_shell("split_sc_bam_sinto_sc_sample_sc2")
+        for g in ("g1", "g2"):
+            h.check_file("results/genome_tracks/sc_sinto/sc2/{}.bam".format(g))
+        recs = h.read_log()
+        assert len([r for r in recs if r["tool"] == "sinto"]) == 1
+        view_h = [r for r in recs if r["tool"] == "samtools" and r.get("op") == "view"
+                  and "-H" in r["argv"]]
+        assert len(view_h) == 1, "sc2 should create one header-only BAM for missing g2"
+
+        for sample in ("sc1", "sc2"):
+            for group in ("g1", "g2"):
+                inst = "split_sc_bam_sc_sample_{}_sc_group_{}".format(sample, group)
+                out = scratch / "results/genome_tracks/sc_bams/{}/{}.bam".format(sample, group)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text("STALE")
+                h.run_shell(inst)
+                src = scratch / "results/genome_tracks/sc_sinto/{}/{}.bam".format(sample, group)
+                assert out.read_bytes() == src.read_bytes() and out.stat().st_size > 0
+
+        h.reset_log()
+        for group, expected_inputs in (("g1", 2), ("g2", 2)):
+            h.run_shell("merge_sc_bams_sc_group_" + group)
+            h.check_file("results/genome_tracks/merged_bams/{}.bam".format(group))
+            h.check_file("results/genome_tracks/merged_bams/{}.bam.bai".format(group))
+        recs = [r for r in h.read_log() if r["tool"] == "samtools" and r.get("op") == "merge"]
+        assert len(recs) == 2
+        for rec in recs:
+            assert len(rec["argv"]) == 6, rec["argv"]  # merge -@ 4 out in1 in2
+            assert all("sc_bams/" in t for t in rec["argv"][4:]), rec["argv"]
+        for group in ("g1", "g2"):
+            h.run_shell("coverage_sc_sc_group_" + group)
+            bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))
+            assert bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+        # fail-closed on sc coverage as well
+        bw = scratch / "results/genome_tracks/bigWigs/g1.bw"
+        bw.write_bytes(b"STALE")
+        p = h.run_shell("coverage_sc_sc_group_g1", expect=None,
+                        extra_env={"STUB_EMPTY_BIGWIG": "1"})
+        assert p.returncode != 0 and not bw.exists()
+        h.run_shell("coverage_sc_sc_group_g1")
+
+        # ---- ucsc hub shell: stale symlink cleanup + numeric trackDb ----
+        gdir = scratch / "results/genome_tracks/bigWigs/mm10"
+        gdir.mkdir(parents=True)
+        (gdir / "ghost.bw").symlink_to("../ghost.bw")
+        h.run_shell("ucsc_hub")
+        assert not (gdir / "ghost.bw").is_symlink()
+        links = {p.name for p in gdir.iterdir() if p.is_symlink()}
+        assert links == {"g1.bw", "g2.bw", "treated.bw", "untreated.bw"}, links
+        tdb = h.check_file("results/genome_tracks/bigWigs/mm10/trackDb.txt").read_text()
+        for group, rgb in (("g1", "0,0,0"), ("g2", "0,0,0"),
+                           ("treated", "0,255,255"), ("untreated", "128,0,128")):
+            assert "track {}\n".format(group) in tdb
+            assert "color {}\n".format(rgb) in tdb
+        assert "chr1-1000-2000" not in tdb and len(re.findall(r"^track \S+$", tdb, re.M)) == 5
+
+        # ---- plot_tracks opt-in execution (gene + region pair) ----
+        h.reset_log()
+        h.run_shell("plot_tracks_Tmem26")
+        h.check_file("results/genome_tracks/tracks/Tmem26.pdf")
+        plot_rec = [r for r in h.read_log() if r["tool"] == "gtracks"][-1]
+        expected_bws = ["results/genome_tracks/bigWigs/{}.bw".format(g)
+                        for g in ("g1", "g2", "treated", "untreated")]
+        assert plot_rec["coords"] == "chr1:98000-103000", plot_rec
+        assert plot_rec["bws"] == expected_bws, plot_rec["bws"]
+        assert plot_rec["colors"] == ["#000000", "#000000", "#00FFFF", "#800080"]
+        assert plot_rec["max"] == "10"
+        assert plot_rec["gene_rows"] == "2" and plot_rec["genes_height"] == "2"
+        assert plot_rec["x_axis"] == "bottom" and plot_rec["width"] == "20"
+
+        h.reset_log()
+        h.run_shell("plot_tracks_chr1-1000-2000")
+        h.check_file("results/genome_tracks/tracks/chr1-1000-2000.pdf")
+        plot_rec = [r for r in h.read_log() if r["tool"] == "gtracks"][-1]
+        assert plot_rec["coords"] == "chr1:1000-2000"
+        assert plot_rec["bws"] == expected_bws
+        assert plot_rec["max"] is None
+        assert plot_rec["gene_rows"] == "1"
+        assert plot_rec["colors"] == ["#000000", "#000000", "#00FFFF", "#800080"]
+
+        # plot failure injection + stale clearing + empty-output fail-closed
+        stale_pdf = scratch / "results/genome_tracks/tracks/Tmem26.pdf"
+        stale_pdf.write_bytes(b"%PDF-STALE")
+        p = h.run_shell("plot_tracks_Tmem26", expect=None,
+                        extra_env={"STUB_FAIL_TOOL": "gtracks"})
+        assert p.returncode != 0 and not stale_pdf.exists()
+        p = h.run_shell("plot_tracks_Tmem26", expect=None,
+                        extra_env={"STUB_EMPTY_PLOT": "1"})
+        assert p.returncode != 0 and not stale_pdf.exists()
+        h.run_shell("plot_tracks_Tmem26")
+
+        # mutation: reverting the workflow to config.samples_list must fail at runtime
+        mut_wf = scratch / "mutated.oxoflow"
+        wf_src = (ROOT / "main.oxoflow").read_text()
+        mut_wf.write_text(wf_src.replace("config.samples_cohort", "config.samples_list")
+                                .replace("config.sc_groups", "config.samples_list"))
+        mut_proc = run([OXO, "debug", "mutated.oxoflow"], cwd=scratch)
+        mut_shells = parse_debug(mut_proc.stdout + mut_proc.stderr)
+        mut_shell = mut_shells["plot_tracks_Tmem26"]
+        assert "chr1-1000-2000" in mut_shell
+        p = h.run_shell("plot_tracks_Tmem26", shell=mut_shell, expect=None)
+        assert p.returncode != 0, "mutated plot shell should fail"
+        assert "missing/empty bigWig for track group" in p.stderr, p.stderr
+        assert ("Tmem26" in p.stderr or "chr1-1000-2000" in p.stderr), p.stderr
+        assert not (scratch / "results/genome_tracks/tracks/Tmem26.pdf").exists()
+        h.run_shell("plot_tracks_Tmem26")
+
+        # ---- make_bed + igv_report opt-in execution ----
+        stale_bed = scratch / "results/genome_tracks/genes.bed"
+        stale_bed.write_text("STALE\n")
+        h.run_shell("make_bed")
+        assert stale_bed.read_text() == (
+            "chr1\t1000\t2000\tchr1-1000-2000\n"
+            "chr1\t98000\t103000\tTmem26\n"
+        ), repr(stale_bed.read_text())
+        good_annot = scratch / "results/genome_tracks/genes_annotated.tsv"
+        saved_annot = good_annot.read_bytes()
+        good_annot.write_text("chr1\t1\t2\n")  # malformed NF=3
+        p = h.run_shell("make_bed", expect=None)
+        assert p.returncode != 0
+        good_annot.write_bytes(saved_annot)
+        h.run_shell("make_bed")
+
+        h.reset_log()
+        h.run_shell("igv_report")
+        html_path = h.check_file("results/genome_tracks/igv-report.html")
+        html = html_path.read_text()
+        assert "<html>" in html and "Genes and genomic regions" in html
+        assert ">Variants</label>" not in html
+        rec = [r for r in h.read_log() if r["tool"] == "create_report"][-1]
+        assert rec["genome"] == "mm10"
+        assert rec["tracks"] == [
+            "results/genome_tracks/merged_bams/{}.bam".format(g)
+            for g in ("g1", "g2", "treated", "untreated")
+        ], rec["tracks"]
+        assert rec["bed"] == "results/genome_tracks/genes.bed"
+        # failure after success: must fail and not expose stale HTML
+        p = h.run_shell("igv_report", expect=None,
+                        extra_env={"STUB_FAIL_TOOL": "create_report"})
+        assert p.returncode != 0, "create_report failure was masked"
+        assert not html_path.exists(), "stale igv-report.html survived failure"
+        assert not (scratch / "results/genome_tracks/igv-report.html.tmp").exists()
+        html_path.write_text("STALE_HTML<html>")
+        p = h.run_shell("igv_report", expect=None,
+                        extra_env={"STUB_CREATE_REPORT_EMPTY": "1"})
+        assert p.returncode != 0 and not html_path.exists(), "empty report must fail closed"
+        h.run_shell("igv_report")
+        # mutation: the pre-fix unchecked command + stale removal resurrects masking
+        mut = shells["igv_report"]
+        mut = mut.replace("set -euo pipefail", ": # mutation: no strict mode")
+        mut = re.sub(r'^rm -f "\$out" "\$out\.tmp"$', ": # mutation: keep stale",
+                     mut, flags=re.M, count=1)
+        mut = re.sub(r"if ! (create_report .*?); then\n.*?\nfi\n", r"\1\n",
+                     mut, flags=re.S, count=1)
+        assert 'if ! create_report' not in mut
+        html_path.write_text("<!DOCTYPE html><html><body>STALE_MUT</body></html>")
+        p = h.run_shell("igv_report", shell=mut, expect=None,
+                        extra_env={"STUB_FAIL_TOOL": "create_report"})
+        assert p.returncode == 0 and "STALE_MUT" in html_path.read_text(), (
+            "igv mutation should mask create_report failure rc={} stderr={}\nshell:\n{}".format(
+                p.returncode, p.stderr, mut))
+        html_path.unlink()
+        h.run_shell("igv_report")
+
+        # ---- env_export opt-in execution (conda stub) ----
+        h.reset_log()
+        names = {
+            "env_export_pygenometracks": "pygenometracks.yaml",
+            "env_export_sinto": "sinto.yaml",
+            "env_export_igv_reports": "igv_reports.yaml",
+        }
+        for inst, fname in names.items():
+            out = scratch / "results/genome_tracks/envs" / fname
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("STALE\n")
+            h.run_shell(inst)
+            assert "name:" in out.read_text() and out.stat().st_size > 0
+        assert len([r for r in h.read_log() if r["tool"] == "conda"]) == 3
+        for inst, fname in names.items():
+            out = scratch / "results/genome_tracks/envs" / fname
+            out.write_text("STALE\n")
+            p = h.run_shell(inst, expect=None, extra_env={"STUB_FAIL_TOOL": "conda"})
+            assert p.returncode != 0 and not out.exists()
+            out.write_text("STALE\n")
+            p = h.run_shell(inst, expect=None, extra_env={"STUB_CONDA_EMPTY": "1"})
+            assert p.returncode != 0 and not out.exists()
+            h.run_shell(inst)
+            assert "name:" in out.read_text()
+
+        print("== executed rule-shell suite PASS")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except AssertionError as exc:
+        print("FAIL: {}".format(exc), file=sys.stderr)
+        sys.exit(1)
