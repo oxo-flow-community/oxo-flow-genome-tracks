@@ -1,13 +1,17 @@
 # oxo-flow port of epigen/genome_tracks v2.0.5 (sha e7016b746d98be1e824ed6a3b767574458ce7cf7)
 # Default main path: BAM input -> optional per-group merge (samtools) ->
 # deepTools coverage (bamCoverage) -> bigWig -> genome track plots (gtracks)
-# + UCSC track hub. Single-cell mode (sinto barcode splitting, sc_enabled)
-# is ported and live-verified (2026-08-23, tx-ubuntu, exit 0; the tree that
-# became main via PR #2 — see the site audit docs/about/audits/genome-tracks-2026-08.md).
+# + UCSC track hub. Single-cell mode (sinto barcode splitting, sc_enabled):
+# the original single-stage chain was live-verified (2026-08-23, tx-ubuntu,
+# exit 0; the tree that became main via PR #2 — see the site audit
+# docs/about/audits/genome-tracks-2026-08.md); the current two-stage split is
+# validate/lint/dry-run + stub/fixture executed, not yet live-run.
 # The IGV-report rules (make_bed + igv_report, igv_report_enabled) and the
 # conda-env documentation rules (env_export_*, env_export_enabled) are
-# ported below as DRAFT rules — validated and dry-run tested, but not yet
-# run with the real igv-reports env / built conda envs.
+# opt-in / DRAFT: validated, dry-run tested, and executed with deterministic
+# stub tools + fixtures in test/run_rules.py, but not yet run with the real
+# igv-reports env / built conda envs. plot_tracks (plot_enabled) is likewise
+# opt-in and covered by executed fixture tests with a gtracks stub.
 
 [workflow]
 name = "oxo-flow-genome-tracks"
@@ -45,14 +49,15 @@ base_buffer = "2000"
 file_type = "pdf"
 track_colors = "untreated=#800080,treated=#00FFFF"
 
-# All groups that get coverage tracks + plots + hub entries: the bulk groups
-# and single-cell groups (upstream plot_groups = sorted(sc_groups +
-# bulk_groups)). NOTE: the engine re-consolidates this key into a sorted,
-# deduplicated union with [[sample_groups]] samples and [[pairs]] names —
-# the single-cell groups declared here and in [[values]] sc_group therefore
-# join the track fan-out automatically. List order = bigWig order =
-# color-palette order in plot_tracks and trackDb (sorted).
-samples_list = "g1,g2,treated,untreated"
+# Track groups are the bulk groups from [[sample_groups]] (exposed by the
+# engine as config.samples_cohort) plus the single-cell groups in sc_groups
+# below (upstream plot_groups = sorted(sc_groups + bulk_groups)). The engine's
+# config.samples_list is derived and re-consolidated from [[sample_groups]]
+# and [[pairs]], so it ALSO contains gene/region pair IDs (which have no
+# coverage BAM/bigWig). Track consumers therefore use the group
+# variables directly and never config.samples_list. When sc_enabled = false,
+# clear sc_groups as well (e.g. `sc_groups=`) so track consumers do not wait
+# for single-cell bigWigs/BAMs that the disabled sc rules never produce.
 
 # Single-cell mode (upstream: any annotation 'group' value ending in .tsv
 # switches that sample to sinto barcode splitting). oxo-flow cannot discover
@@ -60,11 +65,12 @@ samples_list = "g1,g2,treated,untreated"
 # paths and the sc groups are declared explicitly. Set sc_enabled = false if
 # you have no single-cell samples.
 sc_enabled = true
-# pair-level gtracks plots: needs gene-named bigWigs (upstream's data
-# layout: {pair_id} names a gene whose annotated bigWigs carry that gene's
-# expression). The mini fixtures use generic sample/group names (g1/g2/
-# treated/untreated), so gtracks would look up a nonexistent bigWig per
-# gene — keep plots off for the mini fixtures (turn on with real data).
+# pair-level gtracks plots (opt-in here; upstream always includes them).
+# [[pairs]] is the gene/region fan-out (pair_id must appear in gene_list),
+# while the plotted bigWigs are the coverage tracks of the bulk + sc track
+# groups below — generic group names (g1/g2/treated/untreated) are fine.
+# Default off keeps the mini fixture default graph small; enable with
+# plot_enabled = true (executed in test/run_rules.py with a gtracks stub).
 plot_enabled = false
 # one aligned BAM per sc sample: {sc_bam_dir}/{sc_id}.bam (BAMs need a CB
 # cell-barcode tag per read, see test/fixtures/make_sc_fixtures.py)
@@ -72,8 +78,8 @@ sc_bam_dir = "test/fixtures/sc_bams"
 # one 2-column barcode TSV (barcode<TAB>group, no header) per sc sample:
 # {sc_metadata}/{sc_id}.tsv — the group values of col 2 become the sc groups
 sc_metadata = "test/fixtures/sc_metadata"
-# unique group values of the sc metadata TSV col-2 (merged + sorted into
-# samples_list above)
+# unique group values of the sc metadata TSV col-2; consumed as track
+# groups together with config.samples_cohort (bulk groups)
 sc_groups = "g1,g2"
 
 # IGV report (igv-reports), deactivated upstream (commented out of rule all)
@@ -108,18 +114,19 @@ values = ["g1", "g2"]
 
 # genes / genomic regions of the gene_list CSV (upstream fan-out unit for
 # plot_tracks); ':' in region names is replaced by '-' like upstream output
-# file naming (genes.replace(':', '-'))
+# file naming (genes.replace(':', '-')). A pair is only a plot target: its
+# ID is NOT a track group and never becomes a bigWig input (the engine's
+# derived samples_list does contain pair IDs, which is why track rules must
+# not expand over samples_list).
 [[pairs]]
 pair_id = "chr1-1000-2000"
 experiment = "chr1-1000-2000"
 
-# plot_tracks is when-gated off for the mini fixtures (plot_enabled =
-# false above): with generic sample/group names the gtracks bigWig lookup
-# cannot resolve gene-named experiments, and the fixture region pair also
-# collides with the engine's samples_list consolidation (the pair name is
-# injected into config.samples_list, so the rule's bwlist loop would
-# request bigWigs/<pair_id>.bw which no coverage rule produces). The
-# coverage + ucsc_hub tails are fully live-tested.
+# real gene-named pair (multi-isoform Tmem26 in the fixture genome BED) so
+# the opt-in plot_tracks test exercises both parse_region and parse_gene
+[[pairs]]
+pair_id = "Tmem26"
+experiment = "Tmem26"
 
 # merge .bam files of the same group according to annotation using samtools
 # https://www.htslib.org/doc/samtools-merge.html
@@ -157,7 +164,19 @@ input = ["{config.result_path}/genome_tracks/merged_bams/{sample}.bam"]
 output = ["{config.result_path}/genome_tracks/bigWigs/{sample}.bw"]
 log = "logs/rules/coverage_{sample}.log"
 shell = """
-bamCoverage --bam {input[0]} {config.bamCoverage_parameters} -o {output[0]} > {output[0]}.log 2>&1;
+set -euo pipefail
+out={output[0]}
+log="$out.log"
+mkdir -p "${out%/*}"
+# clear stale outputs so a failed re-run can never hide behind old files
+rm -f "$out" "$log"
+if ! bamCoverage --bam "{input[0]}" {config.bamCoverage_parameters} -o "$out" > "$log" 2>&1; then
+  cat "$log" >&2
+  rm -f "$out"
+  echo "bamCoverage failed for {input[0]}" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "bamCoverage produced empty/missing bigWig: $out" >&2; cat "$log" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -178,12 +197,17 @@ input = ["{config.gene_list}", "{config.genome_bed}"]
 output = ["{config.result_path}/genome_tracks/genes_annotated.tsv"]
 log = "logs/rules/annotate_genes.log"
 shell = """
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out" {config.result_path}/genome_tracks/genes_not_found.csv
 python3 scripts/annotate_genes.py \
     --gene-list {input[0]} \
     --genome-bed {input[1]} \
     --base-buffer {config.base_buffer} \
-    --out {output[0]} \
+    --out "$out" \
     --not-found-out {config.result_path}/genome_tracks/genes_not_found.csv
+[ -f "$out" ] || { echo "annotate_genes did not write $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -201,31 +225,52 @@ input = [
     "{config.gene_list}",
     "{config.result_path}/genome_tracks/genes_annotated.tsv",
 ]
+# bigWig inputs are the actual track groups (bulk [[sample_groups]] via
+# config.samples_cohort + single-cell config.sc_groups) — never the engine's
+# derived config.samples_list, which also contains [[pairs]] IDs that have
+# no coverage producer.
 expand_inputs = [
-    { pattern = "{config.result_path}/genome_tracks/bigWigs/{sample}.bw", variables = { sample = "config.samples_list" } }
+    { pattern = "{config.result_path}/genome_tracks/bigWigs/{sample}.bw", variables = { sample = "config.samples_cohort" } },
+    { pattern = "{config.result_path}/genome_tracks/bigWigs/{sample}.bw", variables = { sample = "config.sc_groups" } },
 ]
 output = ["{config.result_path}/genome_tracks/tracks/{pair_id}.{config.file_type}"]
 depends_on = ["coverage"]
 log = "logs/rules/plot_tracks_{pair_id}.log"
 shell = """
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+# clear stale output so a failed re-run can never hide behind old files
+rm -f "$out"
 export GTRACKS_GENES_PATH={input[0]}
 
 line=$(awk -F'\\t' '$1==g' g="{pair_id}" {input[2]})
-coords=$(echo "$line" | awk -F'\\t' '{{print $2":"$3"-"$4}}')
-rows=$(echo "$line" | cut -f5)
-ymax=$(echo "$line" | cut -f6)
-if [ "$ymax" != "0" ]; then maxflag="--max $ymax"; else maxflag=""; fi
-bwlist=""
-for s in $(echo {config.samples_list} | tr ',' ' '); do
-  bwlist="$bwlist {config.result_path}/genome_tracks/bigWigs/$s.bw"
-done
-palette=""
-for s in $(echo {config.samples_list} | tr ',' ' '); do
-  c=$(echo {config.track_colors} | tr ',' '\\n' | awk -F= '$1==g' g="$s" | sed 's/^[^=]*=//')
+[ -n "$line" ] || { echo "no annotation row for pair {pair_id} in {input[2]}" >&2; exit 1; }
+coords=$(printf '%s\\n' "$line" | awk -F'\\t' '{print $2":"$3"-"$4}')
+rows=$(printf '%s\\n' "$line" | cut -f5)
+ymax=$(printf '%s\\n' "$line" | cut -f6)
+[ -n "$coords" ] && [ -n "$rows" ] && [ -n "$ymax" ] || { echo "malformed annotation row for {pair_id}: $line" >&2; exit 1; }
+maxargs=()
+if [ "$ymax" != "0" ]; then maxargs=(--max "$ymax"); fi
+# sorted track-group list: bulk + sc groups, excluding pair IDs
+groups=$(printf '%s,%s\\n' "{config.samples_cohort}" "{config.sc_groups}" | tr ',' '\\n' | sed '/^[[:space:]]*$/d' | sort -u | tr '\\n' ',' | sed 's/,$//')
+[ -n "$groups" ] || { echo "no track groups: config.samples_cohort and config.sc_groups are empty" >&2; exit 1; }
+bwlist=()
+palette=()
+for s in $(printf '%s\\n' "$groups" | tr ',' ' '); do
+  bw="{config.result_path}/genome_tracks/bigWigs/$s.bw"
+  [ -s "$bw" ] || { echo "missing/empty bigWig for track group $s: $bw" >&2; exit 1; }
+  bwlist+=("$bw")
+  c=$(printf '%s\\n' "{config.track_colors}" | tr ',' '\\n' | awk -F= -v g="$s" '$1==g { sub(/^[^=]*=/, ""); print; exit }')
   if [ -z "$c" ]; then c="#000000"; fi
-  palette="$palette '$c'"
+  palette+=("$c")
 done
-gtracks "$coords" $bwlist {output[0]} --genes {input[0]} $maxflag --gene-rows "$rows" --genes-height "$rows" --x-axis {config.x_axis} --width {config.width} --color-palette "$palette"
+if ! gtracks "$coords" "${bwlist[@]}" "$out" --genes "{input[0]}" ${maxargs[@]+"${maxargs[@]}"} --gene-rows "$rows" --genes-height "$rows" --x-axis "{config.x_axis}" --width "{config.width}" --color-palette "${palette[@]}"; then
+  rm -f "$out"
+  echo "gtracks failed for pair {pair_id}" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "gtracks produced empty/missing plot: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -241,7 +286,8 @@ conda = "envs/pygenometracks.yaml"
 name = "ucsc_hub"
 description = "Create a UCSC genome browser track hub for all bigWigs"
 expand_inputs = [
-    { pattern = "{config.result_path}/genome_tracks/bigWigs/{sample}.bw", variables = { sample = "config.samples_list" } }
+    { pattern = "{config.result_path}/genome_tracks/bigWigs/{sample}.bw", variables = { sample = "config.samples_cohort" } },
+    { pattern = "{config.result_path}/genome_tracks/bigWigs/{sample}.bw", variables = { sample = "config.sc_groups" } },
 ]
 # UCSC hub layout (as scripts/ucsc_hub.py writes it): hub.txt + genomes.txt
 # at the hub root (bigWigs/), trackDb.txt inside the per-genome directory.
@@ -253,13 +299,19 @@ output = [
 depends_on = ["coverage"]
 log = "logs/rules/ucsc_hub.log"
 shell = """
+set -euo pipefail
+hubdir={config.result_path}/genome_tracks/bigWigs
+groups=$(printf '%s,%s\\n' "{config.samples_cohort}" "{config.sc_groups}" | tr ',' '\\n' | sed '/^[[:space:]]*$/d' | sort -u | tr '\\n' ',' | sed 's/,$//')
+[ -n "$groups" ] || { echo "no track groups: config.samples_cohort and config.sc_groups are empty" >&2; exit 1; }
+rm -f "$hubdir/genomes.txt" "$hubdir/hub.txt" "$hubdir/{config.genome}/trackDb.txt"
 python3 scripts/ucsc_hub.py \
-    --bw-dir {config.result_path}/genome_tracks/bigWigs \
+    --bw-dir "$hubdir" \
     --genome {config.genome} \
     --project-name {config.project_name} \
     --email {config.email} \
-    --groups {config.samples_list} \
+    --groups "$groups" \
     --colors {config.track_colors}
+[ -s "$hubdir/genomes.txt" ] && [ -s "$hubdir/hub.txt" ] && [ -s "$hubdir/{config.genome}/trackDb.txt" ] || { echo "ucsc_hub did not write all hub files" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -274,7 +326,12 @@ input = ["{config.sample_annotation}"]
 output = ["{config.result_path}/genome_tracks/configs/{config.project_name}_annot.csv"]
 log = "logs/rules/annot_export.log"
 shell = """
-cp {input[0]} {output[0]}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out"
+cp {input[0]} "$out"
+[ -s "$out" ] || { echo "missing/empty exported file: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -289,7 +346,12 @@ input = ["{config.gene_list}"]
 output = ["{config.result_path}/genome_tracks/configs/gene_list.csv"]
 log = "logs/rules/gene_list_export.log"
 shell = """
-cp {input[0]} {output[0]}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out"
+cp {input[0]} "$out"
+[ -s "$out" ] || { echo "missing/empty exported file: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -304,7 +366,12 @@ input = ["main.oxoflow"]
 output = ["{config.result_path}/genome_tracks/configs/{config.project_name}_config.yaml"]
 log = "logs/rules/config_export.log"
 shell = """
-python3 scripts/export_config.py {input[0]} {output[0]}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out"
+python3 scripts/export_config.py {input[0]} "$out"
+[ -s "$out" ] || { echo "config_export did not write $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -320,12 +387,14 @@ memory = "1000M"
 # (see README "Test" and the site audit docs/about/audits/genome-tracks-2026-08.md).
 # The two-stage split (split_sc_bam_sinto + split_sc_bam) that fixes
 # the concurrent-sinto race has been validate/lint/dry-run/debug verified
-# (oxo-flow 0.35.1, 2026-12-16) but not yet live-run — do not claim it live.
-# The IGV rules (make_bed + igv_report) remain DRAFT — the igv-reports
-# conda env has not been built yet. The sc rules are gated on
-# config.sc_enabled, the IGV rules on config.igv_report_enabled — with the
-# fixture defaults only the sc path is active; igv_report is never in the
-# default graph (upstream deactivated it at v2.0.5).
+# (oxo-flow 0.35.1/0.36.1) and executed with deterministic stubs/fixtures in
+# test/run_rules.py, but not yet live-run with real sinto — do not claim it
+# live. The IGV rules (make_bed + igv_report) remain DRAFT — the igv-reports
+# conda env has not been built yet (shell tested with a create_report stub in
+# test/run_rules.py). The sc rules are gated on config.sc_enabled, the IGV
+# rules on config.igv_report_enabled — with the fixture defaults only the sc
+# path is active; igv_report is never in the default graph (upstream
+# deactivated it at v2.0.5).
 
 # split a single-cell BAM into per-group BAMs by cell barcode using sinto
 # https://timoast.github.io/sinto/basic_usage.html#filter-cell-barcodes-from-bam-file
@@ -455,7 +524,7 @@ conda = "envs/pygenometracks.yaml"
 # generate a bigWig coverage file per single-cell group (deepTools
 # bamCoverage) — same command as the bulk coverage rule; the bulk + sc
 # variants both write into bigWigs/, which plot_tracks / ucsc_hub consume
-# via config.samples_list
+# via config.samples_cohort + config.sc_groups (never config.samples_list)
 [[rules]]
 name = "coverage_sc"
 description = "Generate a bigWig coverage file per single-cell group (deepTools bamCoverage)"
@@ -465,7 +534,19 @@ log = "logs/rules/coverage_sc_{sc_group}.log"
 when = "config.sc_enabled"
 depends_on = ["merge_sc_bams"]
 shell = """
-bamCoverage --bam {input[0]} {config.bamCoverage_parameters} -o {output[0]} > {output[0]}.log 2>&1;
+set -euo pipefail
+out={output[0]}
+log="$out.log"
+mkdir -p "${out%/*}"
+# clear stale outputs so a failed re-run can never hide behind old files
+rm -f "$out" "$log"
+if ! bamCoverage --bam "{input[0]}" {config.bamCoverage_parameters} -o "$out" > "$log" 2>&1; then
+  cat "$log" >&2
+  rm -f "$out"
+  echo "bamCoverage failed for {input[0]}" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "bamCoverage produced empty/missing bigWig: $out" >&2; cat "$log" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -489,14 +570,23 @@ log = "logs/rules/make_bed.log"
 when = "config.igv_report_enabled"
 depends_on = ["annotate_genes"]
 shell = """
-awk -F'\\t' '{print $2"\\t"$3"\\t"$4"\\t"$1}' {input[0]} > {output[0]}
+set -euo pipefail
+out={output[0]}
+[ -s {input[0]} ] || { echo "missing/empty annotation table: {input[0]}" >&2; exit 1; }
+mkdir -p "${out%/*}"
+rm -f "$out"
+awk -F'\\t' 'NF >= 4 {print $2"\\t"$3"\\t"$4"\\t"$1}' {input[0]} > "$out"
+[ -s "$out" ] || { rm -f "$out"; echo "make_bed produced empty BED: $out" >&2; exit 1; }
+awk -F'\\t' 'NF != 4 { exit 1 }' "$out" || { rm -f "$out"; echo "make_bed produced malformed BED4 rows" >&2; exit 1; }
 """
 
 [rules.resources]
 threads = 1
 memory = "1000M"
 
-# create a self-contained IGV report for all groups (bulk + sc)
+# create a self-contained IGV report for all track groups (bulk + sc; the
+# engine's derived samples_list also holds pair IDs, so the track inputs are
+# expanded from config.samples_cohort + config.sc_groups instead)
 # (upstream igv_report — temporarily deactivated upstream at v2.0.5, ported
 # as opt-in: igv_report_enabled = true + `-t igv_report`; the sed call
 # replaces the 'Variants' collapsible label like upstream; upstream's dynamic
@@ -508,7 +598,8 @@ name = "igv_report"
 description = "Create a self-contained IGV report of all merged BAMs over the gene regions (igv-reports create_report)"
 input = ["{config.result_path}/genome_tracks/genes.bed"]
 expand_inputs = [
-    { pattern = "{config.result_path}/genome_tracks/merged_bams/{sample}.bam", variables = { sample = "config.samples_list" } }
+    { pattern = "{config.result_path}/genome_tracks/merged_bams/{sample}.bam", variables = { sample = "config.samples_cohort" } },
+    { pattern = "{config.result_path}/genome_tracks/merged_bams/{sample}.bam", variables = { sample = "config.sc_groups" } },
 ]
 output = ["{config.result_path}/genome_tracks/igv-report.html"]
 log = "logs/rules/igv_report.log"
@@ -517,11 +608,37 @@ when = "config.igv_report_enabled"
 # ordering via depends_on, like the upstream report() wrapper
 depends_on = ["make_bed", "merge_bams", "merge_sc_bams"]
 shell = """
-bams=$(echo {input} | cut -d' ' -f2-)
-create_report {input[0]} --genome {config.genome} --tracks $bams --output {output[0]}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+# fail closed: never let a failed create_report hide behind a stale HTML
+rm -f "$out" "$out.tmp"
+read -r -a all_inputs <<< "{input}"
+bed="${all_inputs[0]}"
+[ -s "$bed" ] || { echo "missing/empty genes BED: $bed" >&2; exit 1; }
+bams=("${all_inputs[@]:1}")
+[ "${#bams[@]}" -gt 0 ] || { echo "no merged BAM tracks for igv_report" >&2; exit 1; }
+for b in "${bams[@]}"; do
+  [ -s "$b" ] || { echo "missing/empty track BAM: $b" >&2; exit 1; }
+done
+sorted_bams=$(printf '%s\\n' "${bams[@]}" | LC_ALL=C sort)
+bam_args=()
+while IFS= read -r b; do
+  bam_args+=("$b")
+done <<< "$sorted_bams"
+if ! create_report "$bed" --genome {config.genome} --tracks "${bam_args[@]}" --output "$out"; then
+  rm -f "$out" "$out.tmp"
+  echo "create_report failed for $out" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "create_report produced empty/missing HTML: $out" >&2; exit 1; }
+grep -qi '<html' "$out" || { rm -f "$out"; echo "create_report output is not HTML: $out" >&2; exit 1; }
 
 # replace 'Variants' with 'Genes and genomic regions' in the HTML
-sed 's/<label for="collapsible" class="lbl-toggle">Variants<\\/label>/<label for="collapsible" class="lbl-toggle">Genes and genomic regions<\\/label>/g' {output[0]} > {output[0]}.tmp && mv {output[0]}.tmp {output[0]}
+sed 's/<label for="collapsible" class="lbl-toggle">Variants<\\/label>/<label for="collapsible" class="lbl-toggle">Genes and genomic regions<\\/label>/g' "$out" > "$out.tmp"
+[ -s "$out.tmp" ] || { rm -f "$out" "$out.tmp"; echo "sed produced empty HTML: $out.tmp" >&2; exit 1; }
+mv "$out.tmp" "$out"
+[ -s "$out" ] || { rm -f "$out"; echo "missing/empty final IGV report: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -554,7 +671,17 @@ output = ["{config.result_path}/genome_tracks/envs/pygenometracks.yaml"]
 log = "logs/rules/env_export_pygenometracks.log"
 when = "config.env_export_enabled"
 shell = """
-conda env export > {output}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out"
+if ! conda env export > "$out"; then
+  rm -f "$out"
+  echo "conda env export failed" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "conda env export produced empty/missing output: $out" >&2; exit 1; }
+grep -q '^name:' "$out" || { rm -f "$out"; echo "conda env export output has no name entry: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -572,7 +699,17 @@ output = ["{config.result_path}/genome_tracks/envs/sinto.yaml"]
 log = "logs/rules/env_export_sinto.log"
 when = "config.env_export_enabled"
 shell = """
-conda env export > {output}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out"
+if ! conda env export > "$out"; then
+  rm -f "$out"
+  echo "conda env export failed" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "conda env export produced empty/missing output: $out" >&2; exit 1; }
+grep -q '^name:' "$out" || { rm -f "$out"; echo "conda env export output has no name entry: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -590,7 +727,17 @@ output = ["{config.result_path}/genome_tracks/envs/igv_reports.yaml"]
 log = "logs/rules/env_export_igv_reports.log"
 when = "config.env_export_enabled"
 shell = """
-conda env export > {output}
+set -euo pipefail
+out={output[0]}
+mkdir -p "${out%/*}"
+rm -f "$out"
+if ! conda env export > "$out"; then
+  rm -f "$out"
+  echo "conda env export failed" >&2
+  exit 1
+fi
+[ -s "$out" ] || { rm -f "$out"; echo "conda env export produced empty/missing output: $out" >&2; exit 1; }
+grep -q '^name:' "$out" || { rm -f "$out"; echo "conda env export output has no name entry: $out" >&2; exit 1; }
 """
 
 [rules.resources]
