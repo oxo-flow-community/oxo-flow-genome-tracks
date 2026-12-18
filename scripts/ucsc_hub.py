@@ -25,6 +25,9 @@ def main():
     args = ap.parse_args()
 
     groups = [g for g in args.groups.split(",") if g]
+    if not groups:
+        print("ucsc_hub: --groups is empty; at least one track group is required", file=sys.stderr)
+        return 1
 
     # config["track_colors"][group] if group in config["track_colors"] else "#000000"
     color_dict = {}
@@ -38,25 +41,38 @@ def main():
     # create bigWig symlinks (as upstream: os.symlink('../' + basename, ...));
     # upstream's plain symlink is not idempotent — re-runs die with
     # FileExistsError (live on resume) — unlink first.
+    linked = set()
     for group in groups:
         src = os.path.join("..", "{}.bw".format(group))
+        dst = os.path.join(genome_dir, "{}.bw".format(group))
         if not os.path.exists(os.path.join(args.bw_dir, "{}.bw".format(group))):
-            # A name consolidated into samples_list without a coverage rule
-            # (e.g. a [[pairs]] pair_id) has no bigWig — skip it rather than
-            # emitting a dangling symlink and a phantom trackDb entry.
+            # A name listed without a coverage producer (e.g. a stale group)
+            # has no bigWig — skip it rather than emitting a dangling symlink
+            # and a phantom trackDb entry.
             print(
                 "ucsc_hub: no bigWig for group '{}', skipping".format(group),
                 file=sys.stderr,
             )
-            # also drop a stale symlink left by a pre-fix run
-            dst = os.path.join(genome_dir, "{}.bw".format(group))
+            # also drop a stale symlink left by an earlier run
             if os.path.lexists(dst):
                 os.unlink(dst)
             continue
-        dst = os.path.join(genome_dir, "{}.bw".format(group))
         if os.path.lexists(dst):
             os.unlink(dst)
         os.symlink(src, dst)
+        linked.add("{}.bw".format(group))
+
+    # clear stale symlinks left behind by groups removed from the config
+    for name in sorted(os.listdir(genome_dir)):
+        if not name.endswith(".bw") or name in linked:
+            continue
+        stale = os.path.join(genome_dir, name)
+        if os.path.islink(stale):
+            os.unlink(stale)
+            print(
+                "ucsc_hub: removed stale symlink for removed group '{}'".format(name[:-3]),
+                file=sys.stderr,
+            )
 
     # create genomes.txt
     with open(os.path.join(args.bw_dir, "genomes.txt"), "w") as gf:
