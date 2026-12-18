@@ -26,7 +26,13 @@
       "plot_tracks with real gtracks/pyGenomeTracks",
       "igv_report with the real igv-reports env (envs/igv_reports.yaml not built)",
       "env_export_* against real built conda envs"
-    ]
+    ],
+    "env_solve_check": {
+      "method": "CONDA_SUBDIR=linux-64 CONDA_OVERRIDE_GLIBC=2.17 conda create --dry-run; test/check_env_solve.py (2026-12-19)",
+      "igv_reports.yaml": "56 packages (igv-reports 1.14.1, python 3.8.19, pysam 0.22.0, libzlib 1.2.13)",
+      "pygenometracks.yaml": "182 packages (samtools 1.19.2, python 3.10.13, deeptools 3.5.5, pygenometracks 3.8, pip 24.0)",
+      "sinto.yaml": "85 packages (sinto 0.10.0, samtools 1.18, setuptools 80.9.0, python 3.10.8, pysam 0.20.0, openssl 1.1.1w)"
+    }
   },
   "source": {
     "repo": "epigen/genome_tracks",
@@ -53,7 +59,7 @@
       "genome BED for gene annotation (genome_bed, plain or gzipped; 12-column UCSC layout expected, e.g. ref.bed.gz; header/blank lines skipped, malformed rows fail clearly); no genome FASTA or annotation GTF required",
       "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group",
       "compute: up to 4 CPUs / 4 GB per rule (samtools merge, bamCoverage and sinto filterbarcodes at threads=4/4000M); helper rules and the per-group split_sc_bam publisher need 1 CPU / 1 GB; igv_report is fixed at the upstream 8000 MB minimum",
-      "conda/mamba to build the pinned environments (samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, gtracks 1.12.6, sinto 0.10.0, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.20 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
+      "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, gtracks 1.12.6; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
       "disk: results/ for merged BAMs, bigWigs, track plots, the UCSC hub, single-cell split staging (sc_sinto/) and the IGV report"
     ]
   },

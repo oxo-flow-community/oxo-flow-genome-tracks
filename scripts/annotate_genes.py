@@ -12,10 +12,13 @@ Upstream (workflow/Snakefile + workflow/rules/common.smk):
   * gene names with ":" are replaced by "-" (output file naming).
 
 Robustness beyond upstream: the BED may be plain text or gzip-compressed
-(detected from the gzip magic bytes, not the file name), comment/track/browser
-header lines and blank lines are skipped, and malformed records (fewer than 4
-columns, non-integer coordinates, end < start) fail with a clear nonzero error
-instead of an IndexError/ValueError traceback.
+(detected from the gzip magic bytes, not the file name), comment lines and
+space/tab-delimited track/browser header lines and blank lines are skipped,
+and malformed records (fewer than 4 columns, non-integer coordinates,
+end < start) fail with a clear nonzero error instead of a traceback. A gene
+list with no entries or with no gene/region found in the BED fails closed
+(the not-found list is still written for diagnosis) rather than emitting an
+empty annotation table.
 
 Output: tab-separated table with one row per gene:
         name<TAB>chr<TAB>start<TAB>end<TAB>count<TAB>ymax
@@ -54,16 +57,13 @@ def load_gene_intervals(bed_path):
     with open_bed(bed_path) as fh:
         for lineno, raw in enumerate(fh, 1):
             line = raw.strip()
-            if (
-                not line
-                or line.startswith("#")
-                or line == "track"
-                or line.startswith("track ")
-                or line == "browser"
-                or line.startswith("browser ")
-            ):
+            if not line or line.startswith("#"):
                 continue
             fields = line.split()
+            # BED header lines use spaces or tabs ("track name=..." /
+            # "track\tname=..."); recognize the first token before shape checks.
+            if fields and fields[0] in ("track", "browser"):
+                continue
             if len(fields) < 4:
                 raise BedFormatError(
                     "{}:{}: expected at least 4 BED columns "
@@ -130,6 +130,15 @@ def main():
         for row in reader:
             gene_dict[row["gene_region"]] = row["ymax"]
 
+    if not gene_dict:
+        print(
+            "annotate_genes: error: gene list {} contains no entries".format(
+                args.gene_list
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         intervals = load_gene_intervals(args.genome_bed)
     except (BedFormatError, OSError) as exc:
@@ -156,9 +165,20 @@ def main():
         with open(args.not_found_out, "w", newline="") as f:
             for g in remove_genes:
                 f.write(g + "\n")
-        genes = [g for g in genes if g not in remove_genes]
     elif os.path.exists(args.not_found_out):
         os.remove(args.not_found_out)
+    if not gene_annot_list:
+        # fail closed: an empty annotation table would silently break
+        # downstream plotting/make_bed and hides a typo in the gene list
+        print(
+            "annotate_genes: error: none of the {} gene list entries were found "
+            "in {} (see {})".format(
+                len(genes), args.genome_bed, args.not_found_out
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    genes = [g for g in genes if g not in remove_genes]
 
     # ':' -> '-' in gene names (output file naming, as upstream)
     genes = [g.replace(":", "-") for g in genes]

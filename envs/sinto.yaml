@@ -8,7 +8,9 @@ dependencies:
   # sinto imports pkg_resources (setuptools >=81 removed it, live) and
   # the split rule indexes the fixture BAMs first (live: 'fetch called
   # on bamfile without index'). Pin every direct dependency exactly so
-  # rebuilds cannot drift (audited by test/test_scripts.py).
+  # rebuilds cannot drift (audited by test/test_scripts.py); these pins
+  # solve on linux-64 (sinto 0.10.0 -> pysam 0.20.0 / openssl 1.1.1w;
+  # samtools 1.19.2 / python 3.10.13 are incompatible with that range).
   - setuptools=80.9.0
-  - samtools=1.19.2
-  - python=3.10.13
+  - samtools=1.18
+  - python=3.10.8

@@ -579,9 +579,11 @@ def main():
         ), repr(stale_bed.read_text())
         good_annot = scratch / "results/genome_tracks/genes_annotated.tsv"
         saved_annot = good_annot.read_bytes()
-        good_annot.write_text("chr1\t1\t2\n")  # malformed NF=3
+        # mixed valid + malformed row must fail instead of silently dropping it
+        good_annot.write_bytes(saved_annot + b"chr1\t1\t2\n")
         p = h.run_shell("make_bed", expect=None)
-        assert p.returncode != 0
+        assert p.returncode != 0 and "malformed annotation row" in p.stderr, p.stderr
+        assert not stale_bed.exists(), "stale BED survived malformed input"
         good_annot.write_bytes(saved_annot)
         h.run_shell("make_bed")
 

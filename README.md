@@ -122,13 +122,18 @@ Derived from `main.oxoflow`:
   declared per rule in `main.oxoflow` (`[rules.environment]`):
   `envs/pygenometracks.yaml` pins samtools 1.19.2, deepTools 3.5.5,
   pyGenomeTracks 3.8, python 3.10.13, pip 24.0 and gtracks 1.12.6 (pip);
-  `envs/sinto.yaml` pins sinto 0.10.0, samtools 1.19.2, setuptools 80.9.0 and
-  python 3.10.13 (sc split); `envs/igv_reports.yaml` pins igv-reports 1.14.1 /
-  python 3.8.20 / pysam 0.22.0 (IGV report, opt-in only). Conda/mamba is
-  required at runtime to build the environments; the helper rules
-  (`annotate_genes`, `ucsc_hub`, `config_export`) need only a system
-  `python3` (stdlib). `test/test_scripts.py` audits every env spec for
-  unpinned direct dependencies.
+  `envs/sinto.yaml` pins sinto 0.10.0, samtools 1.18, setuptools 80.9.0 and
+  python 3.10.8 (sc split; sinto 0.10.0 needs pysam <0.21 whose linux-64
+  builds pair with openssl 1.1.1w / python 3.10.8, not samtools 1.19.2 /
+  python 3.10.13); `envs/igv_reports.yaml` pins igv-reports 1.14.1 /
+  python 3.8.19 / pysam 0.22.0 (IGV report, opt-in only; python 3.8.20
+  conflicts with pysam 0.22.0 via libzlib). Conda/mamba is required at
+  runtime to build the environments; the helper rules (`annotate_genes`,
+  `ucsc_hub`, `config_export`) need only a system `python3` (stdlib).
+  `test/test_scripts.py` audits every env spec for unpinned direct
+  dependencies, and `test/check_env_solve.py` runs a linux-64
+  `conda create --dry-run` solve for every env spec (skipped honestly only
+  when conda or network is unavailable).
 - **Disk** — results land under `results/genome_tracks/`; merged BAMs plus
   per-group bigWigs are the main outputs, modest in size for typical groups.
 
@@ -262,6 +267,10 @@ the `plot_enabled=true` opt-in plan with gene-named `Tmem26` and region
 assertions, plain+gzip and malformed BED handling, stale-link cleanup, env
 pin audit, container-directive sweep, mutation checks).
 
+`test/check_env_solve.py` runs a linux-64 `conda create --dry-run` solve for
+every `envs/*.yaml` spec (verifying exact direct pins appear in the solved
+LINK set; skipped honestly only when conda or network is unavailable).
+
 `python3 test/run_rules.py` then executes the rendered rule shells in a
 private scratch directory with deterministic stub tools (samtools,
 bamCoverage, gtracks, create_report, sinto, conda) — covering every rule,
@@ -281,7 +290,8 @@ live-run on 2026-08-23 on tx-ubuntu — the sinto env built, `coverage_sc`
 exit 0 with the fixture BAMs (fixtures already on disk; sinto needs a `CB`
 tag per read — the generated BAMs have it), and the run's fixes (index
 fixture BAMs, `setuptools` + `samtools` pins in the sinto env (now exact:
-setuptools 80.9.0 / samtools 1.19.2),
+setuptools 80.9.0 / samtools 1.18 with python 3.10.8, the linux-64 solvable
+combination),
 header-only-BAM fallback, `plot_enabled` gate) landed in main via PR #2.
 The two-stage split (`split_sc_bam_sinto` → `split_sc_bam`, fixing
 the concurrent-sinto/index race) is validate/lint/dry-run/debug verified

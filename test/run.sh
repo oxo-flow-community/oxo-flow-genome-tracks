@@ -243,7 +243,8 @@ done
 printf '%s\n' "$igv_block" | grep -Fq 'results/genome_tracks/merged_bams/untreated.bam results/genome_tracks/merged_bams/treated.bam results/genome_tracks/merged_bams/g1.bam results/genome_tracks/merged_bams/g2.bam' || { echo "igv_report track input list changed"; exit 1; }
 if printf '%s\n' "$igv_block" | grep -Fq 'chr1-1000-2000'; then echo "igv_report requests pair BAM"; exit 1; fi
 bed_block=$(rule_block "make_bed" "$TMPOXO/debug.txt")
-printf '%s\n' "$bed_block" | grep -Fq 'NF >= 4' || { echo "make_bed malformed-row projection"; exit 1; }
+printf '%s\n' "$bed_block" | grep -Fq 'NF != 6' || { echo "make_bed missing input row validation"; exit 1; }
+printf '%s\n' "$bed_block" | grep -Fq 'NF == 6' || { echo "make_bed projection changed"; exit 1; }
 printf '%s\n' "$bed_block" | grep -Fq 'NF != 4' || { echo "make_bed missing BED4 validation"; exit 1; }
 
 echo "==> debug: env_export shells clear stale output and validate"
@@ -256,6 +257,9 @@ done
 
 echo "==> unit/audit tests (annotate_genes, ucsc_hub, export_config, env pins, metadata)"
 python3 -B -m unittest discover -s test -p 'test_*.py' -v
+
+echo "==> linux-64 conda env solvability (skips only if conda/network absent)"
+python3 -B test/check_env_solve.py
 
 echo "==> execute rendered rule shells with deterministic stubs + mutation checks"
 OXO="$OXO" python3 -B test/run_rules.py

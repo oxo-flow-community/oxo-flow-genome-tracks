@@ -207,7 +207,7 @@ python3 scripts/annotate_genes.py \
     --base-buffer {config.base_buffer} \
     --out "$out" \
     --not-found-out {config.result_path}/genome_tracks/genes_not_found.csv
-[ -f "$out" ] || { echo "annotate_genes did not write $out" >&2; exit 1; }
+[ -s "$out" ] || { echo "annotate_genes produced empty/missing output: $out" >&2; exit 1; }
 """
 
 [rules.resources]
@@ -572,10 +572,12 @@ depends_on = ["annotate_genes"]
 shell = """
 set -euo pipefail
 out={output[0]}
-[ -s {input[0]} ] || { echo "missing/empty annotation table: {input[0]}" >&2; exit 1; }
 mkdir -p "${out%/*}"
 rm -f "$out"
-awk -F'\\t' 'NF >= 4 {print $2"\\t"$3"\\t"$4"\\t"$1}' {input[0]} > "$out"
+[ -s {input[0]} ] || { echo "missing/empty annotation table: {input[0]}" >&2; exit 1; }
+# reject any malformed input row instead of silently dropping it
+awk -F'\\t' 'NF != 6 { exit 1 }' {input[0]} || { echo "malformed annotation row (expected 6 columns): {input[0]}" >&2; exit 1; }
+awk -F'\\t' 'NF == 6 {print $2"\\t"$3"\\t"$4"\\t"$1}' {input[0]} > "$out"
 [ -s "$out" ] || { rm -f "$out"; echo "make_bed produced empty BED: $out" >&2; exit 1; }
 awk -F'\\t' 'NF != 4 { exit 1 }' "$out" || { rm -f "$out"; echo "make_bed produced malformed BED4 rows" >&2; exit 1; }
 """

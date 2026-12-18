@@ -34,7 +34,9 @@ class TestAnnotateGenes(unittest.TestCase):
         self.plain_bed.write_text(
             "# comment line\n"
             "track name=ref\n"
+            "track\tname=tabbed\n"
             "browser position chr1:1-10\n"
+            "browser\tposition\tchr1:1-10\n"
             "\n"
             "chr1\t100000\t100500\tTmem26\t0\t+\t100000\t100500\t0\t1\t500,\t0,\n"
             "chr1\t100100\t101000\tTmem26\t0\t+\t100100\t101000\t0\t1\t900,\t0,\n"
@@ -98,6 +100,23 @@ class TestAnnotateGenes(unittest.TestCase):
             self.assertIn(needle, proc.stderr, name)
             self.assertIn(name + ":1:", proc.stderr, name)
             self.assertFalse(out.exists(), name)
+
+    def test_all_genes_missing_fails_closed(self):
+        missing = self.tmp / "missing.csv"
+        missing.write_text("gene_region,ymax\nNotInBed,1\n")
+        proc, out, nf = self.invoke(self.plain_bed, "missing.tsv", gene_list=missing)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("none of the 1 gene list entries were found", proc.stderr)
+        self.assertFalse(out.exists(), "empty annotation output must not be accepted")
+        self.assertEqual(nf.read_text(), "NotInBed\n")
+
+    def test_empty_gene_list_fails_closed(self):
+        empty = self.tmp / "empty.csv"
+        empty.write_text("gene_region,ymax\n")
+        proc, out, _ = self.invoke(self.plain_bed, "empty.tsv", gene_list=empty)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("contains no entries", proc.stderr)
+        self.assertFalse(out.exists())
 
     def test_validation_mutation_is_detected(self):
         mutated = self.tmp / "mutated_annotate.py"
@@ -259,10 +278,10 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
             },
             "sinto.yaml": {
                 "sinto": "0.10.0", "setuptools": "80.9.0",
-                "samtools": "1.19.2", "python": "3.10.13",
+                "samtools": "1.18", "python": "3.10.8",
             },
             "igv_reports.yaml": {
-                "igv-reports": "1.14.1", "python": "3.8.20", "pysam": "0.22.0",
+                "igv-reports": "1.14.1", "python": "3.8.19", "pysam": "0.22.0",
             },
         }
         for name, want in expected.items():
@@ -285,7 +304,7 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
     def test_unpinned_dependency_mutation_is_rejected(self):
         pin_re = r"([A-Za-z0-9_.-]+)=([0-9][A-Za-z0-9._-]*)"
         src = (ENVS / "sinto.yaml").read_text()
-        mutated = src.replace("samtools=1.19.2", "samtools").replace(
+        mutated = src.replace("samtools=1.18", "samtools").replace(
             "setuptools=80.9.0", "setuptools <81")
         tmp = Path(tempfile.mkdtemp(prefix="env-pin-"))
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -301,7 +320,8 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         meta = json.loads((ROOT / "metadata.json").read_text())
         reqs = " ".join(meta["installation"]["requirements"])
         for needle in ("samtools 1.19.2", "sinto 0.10.0", "setuptools 80.9.0",
-                       "python 3.10.13", "python 3.8.20"):
+                       "samtools 1.18", "python 3.10.8", "python 3.10.13",
+                       "python 3.8.19"):
             self.assertIn(needle, reqs)
         self.assertNotEqual(meta.get("rating"), "live-verified")
         verification = meta.get("verification")
@@ -311,6 +331,10 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertIn("igv_report", not_live)
         self.assertIn("two-stage", not_live)
         self.assertIn("env_export", not_live)
+        solves = verification.get("env_solve_check", {})
+        self.assertIn("linux-64", solves.get("method", ""))
+        for env_name in ("igv_reports.yaml", "pygenometracks.yaml", "sinto.yaml"):
+            self.assertIn("packages", solves.get(env_name, ""), env_name)
 
     def test_no_container_directives_and_expected_envs(self):
         text = (ROOT / "main.oxoflow").read_text()
