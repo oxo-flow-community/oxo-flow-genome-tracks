@@ -32,7 +32,7 @@
     "env_solve_check": {
       "method": "offline pip-lock hash/Requires-Dist audit (test/check_env_solve.py --offline) + CONDA_SUBDIR=linux-64 CONDA_OVERRIDE_GLIBC=2.17 conda create --dry-run (2026-12-20)",
       "igv_reports.yaml": "56 packages (igv-reports 1.14.1, python 3.8.19, pysam 0.22.0, libzlib 1.2.13)",
-      "pygenometracks.yaml": "191 packages (samtools 1.19.2, python 3.10.13, deeptools 3.5.5, pygenometracks 3.8, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, pip 24.0; gtracks 1.12.6 via pip --require-hashes hash lock)",
+      "pygenometracks.yaml": "195 packages (samtools 1.19.2, python 3.10.13, deeptools 3.5.5, pygenometracks 3.8, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, pytest 8.3.5, pip 24.0; gtracks 1.12.6 via pip --require-hashes hash lock)",
       "sinto.yaml": "85 packages (sinto 0.10.0, samtools 1.18, setuptools 80.9.0, python 3.10.8, pysam 0.20.0, openssl 1.1.1w)"
     }
   },
@@ -62,7 +62,7 @@
       "genome BED for gene annotation (genome_bed, plain or gzipped; 12-column UCSC layout expected, e.g. ref.bed.gz; header/blank lines skipped, malformed rows fail clearly); no genome FASTA or annotation GTF required",
       "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group, and config.sc_samples must list the same ids as [[values]] sc_sample (merge_sc_bams builds exact inputs from it)",
       "compute: up to 4 CPUs / 4 GB per rule (samtools merge, bamCoverage and sinto filterbarcodes at threads=4/4000M); helper rules and the per-group split_sc_bam publisher need 1 CPU / 1 GB; igv_report is fixed at the upstream 8000 MB minimum",
-      "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, gtracks 1.12.6 via pip --require-hashes with wheel/sdist sha256 lock; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
+      "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, pytest 8.3.5, gtracks 1.12.6 via pip --require-hashes with wheel/sdist sha256 lock; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
       "disk: results/ for merged BAMs, bigWigs, track plots, the UCSC hub, single-cell split staging (sc_sinto/) and the IGV report"
     ]
   },

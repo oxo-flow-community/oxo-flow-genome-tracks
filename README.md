@@ -123,8 +123,10 @@ Derived from `main.oxoflow`:
   declared per rule in `main.oxoflow` (`[rules.environment]`):
   `envs/pygenometracks.yaml` pins samtools 1.19.2, deepTools 3.5.5,
   pyGenomeTracks 3.8, python 3.10.13, pip 24.0, plus gtracks' direct
-  runtime/Requires-Dist dependencies seaborn 0.12.2, pybedtools 0.10.0 and
-  gff2bed 1.0.3 (deeptools/pyGenomeTracks are already conda-pinned), and
+  runtime/Requires-Dist dependencies seaborn 0.12.2, pybedtools 0.10.0,
+  gff2bed 1.0.3 and pytest 8.3.5 (deeptools/pyGenomeTracks are already
+  conda-pinned; pytest satisfies pyGenomeTracks' Python Requires-Dist under
+  pip --require-hashes), and
   installs gtracks 1.12.6 via pip in hash-checking mode
   (`--require-hashes`, wheel + sdist sha256 hashes in
   `envs/pygenometracks-pip-lock.txt`) so no unpinned transitive Python
