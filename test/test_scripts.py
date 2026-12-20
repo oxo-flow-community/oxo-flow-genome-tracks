@@ -341,6 +341,7 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                 "samtools": "1.19.2", "deeptools": "3.5.5", "pygenometracks": "3.8",
                 "python": "3.10.13", "pip": "24.0", "seaborn": "0.12.2",
                 "pybedtools": "0.10.0", "gff2bed": "1.0.3",
+                "pytest": "8.3.5",
             },
             "sinto.yaml": {
                 "sinto": "0.10.0", "setuptools": "80.9.0",
@@ -383,7 +384,8 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
             "sha256:bf590a1eecea539f56a0c7f7f9e8852214d3f19113214f9126b77f08190c376c",
         ])
         self.assertEqual(info["requires_dist"], [
-            "deeptools", "gff2bed", "pybedtools", "pygenometracks", "seaborn",
+            "deeptools", "gff2bed", "pybedtools", "pygenometracks", "pytest",
+            "seaborn",
         ])
         proc = run([PY, str(ROOT / "test" / "check_env_solve.py"), "--offline"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -406,6 +408,8 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                  base_lock.replace("\n--require-hashes\n", "\n", 1),
                  "lock file lacks --require-hashes"),
                 ("missing-conda-dep", base_env.replace("  - seaborn=0.12.2\n", ""),
+                 base_lock, "Requires-Dist not supplied"),
+                ("missing-pytest", base_env.replace("  - pytest=8.3.5\n", ""),
                  base_lock, "Requires-Dist not supplied"),
                 ("missing-hash", base_env,
                  base_lock.replace(

@@ -4,8 +4,10 @@
 #   Requires-Dist: deeptools, pyGenomeTracks, seaborn, pybedtools, gff2bed
 # All five distributions are pinned in the conda part of the same env spec
 # (deeptools=3.5.5, pygenometracks=3.8, seaborn=0.12.2, pybedtools=0.10.0,
-# gff2bed=1.0.3), so pip resolves no transitive distribution; --require-hashes
-# verifies the gtracks wheel/sdist integrity.
+# gff2bed=1.0.3). pyGenomeTracks 3.8 also declares pytest in its Python
+# Requires-Dist; pytest is conda-pinned too so --require-hashes resolves no
+# unpinned transitive distribution and verifies the gtracks wheel/sdist.
+# Requires-Dist: deeptools, gff2bed, pybedtools, pygenometracks, pytest, seaborn
 --require-hashes
 gtracks==1.12.6 \
     --hash=sha256:bf590a1eecea539f56a0c7f7f9e8852214d3f19113214f9126b77f08190c376c \
