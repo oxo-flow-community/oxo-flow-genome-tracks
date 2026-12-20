@@ -1,0 +1,12 @@
+# Hash-locked pip requirements for envs/pygenometracks.yaml.
+#
+# gtracks 1.12.6 (PyPI wheel METADATA) declares:
+#   Requires-Dist: deeptools, pyGenomeTracks, seaborn, pybedtools, gff2bed
+# All five distributions are pinned in the conda part of the same env spec
+# (deeptools=3.5.5, pygenometracks=3.8, seaborn=0.12.2, pybedtools=0.10.0,
+# gff2bed=1.0.3), so pip resolves no transitive distribution; --require-hashes
+# verifies the gtracks wheel/sdist integrity.
+--require-hashes
+gtracks==1.12.6 \
+    --hash=sha256:bf590a1eecea539f56a0c7f7f9e8852214d3f19113214f9126b77f08190c376c \
+    --hash=sha256:2adc873c91bdd2933dcd6c528858e0ccc51edf1ca1c952c6a86d131e56adff04

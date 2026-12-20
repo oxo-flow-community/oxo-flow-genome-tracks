@@ -195,8 +195,15 @@ done
 if grep -Fq 'samtools index test/fixtures/sc_bams' "$TMPOXO/debug.txt"; then
   echo "input fixture BAM indexed in place"; exit 1
 fi
-grep -Fq 'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g1.bam' "$TMPOXO/debug.txt" || { echo "merge_sc_bams g1 input contract changed"; exit 1; }
-grep -Fq 'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g2.bam' "$TMPOXO/debug.txt" || { echo "merge_sc_bams g2 input contract changed"; exit 1; }
+for grp in g1 g2; do
+  block=$(rule_block "merge_sc_bams_sc_group_$grp" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -Fq 'samples="sc1,sc2"' || { echo "merge_sc_bams $grp sample list contract changed"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq "bam=\"results/genome_tracks/sc_bams/\$s/$grp.bam\"" || { echo "merge_sc_bams $grp does not build exact sc_samples paths"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'samtools merge -@ 4 "$out" "${bamlist[@]}"' || { echo "merge_sc_bams $grp merge invocation changed"; exit 1; }
+  if printf '%s\n' "$block" | grep -Fq 'sc_bams/*/'; then
+    echo "merge_sc_bams $grp still scans a broad sc_bams glob"; exit 1
+  fi
+done
 
 echo "==> debug: merge shells fail fast, clear stale outputs and validate"
 for r in merge_bams_cohort_untreated merge_bams_cohort_treated \
@@ -257,6 +264,9 @@ done
 
 echo "==> unit/audit tests (annotate_genes, ucsc_hub, export_config, env pins, metadata)"
 python3 -B -m unittest discover -s test -p 'test_*.py' -v
+
+echo "==> offline env/pip closure audit (deterministic)"
+python3 -B test/check_env_solve.py --offline
 
 echo "==> linux-64 conda env solvability (skips only if conda/network absent)"
 python3 -B test/check_env_solve.py

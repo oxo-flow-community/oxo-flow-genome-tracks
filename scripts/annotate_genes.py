@@ -4,7 +4,10 @@
 Upstream (workflow/Snakefile + workflow/rules/common.smk):
   * parse_gene():   scan the genome BED for every line whose name (col 4)
                     equals the gene, take the min start and max end across
-                    isoforms, extend by base_buffer, count isoforms.
+                    isoforms on ONE chromosome, extend by base_buffer
+                    (clamped at 0), count isoforms. A gene name that occurs on
+                    multiple chromosomes is rejected as ambiguous rather than
+                    merging loci across chromosomes.
   * parse_region(): for "chr:start-end" entries take the coordinates verbatim,
                     count = 1 (no BED lookup, no base_buffer).
   * genes not found in the BED are dropped and written to
@@ -52,7 +55,7 @@ def open_bed(path):
 
 
 def load_gene_intervals(bed_path):
-    """Parse the BED once into {name: [chrom, min_start, max_end, count]}."""
+    """Parse the BED once into {(chrom, name): [min_start, max_end, count]}."""
     intervals = {}
     with open_bed(bed_path) as fh:
         for lineno, raw in enumerate(fh, 1):
@@ -86,25 +89,35 @@ def load_gene_intervals(bed_path):
                         bed_path, lineno, chrom, start, end
                     )
                 )
-            entry = intervals.get(name)
+            key = (chrom, name)
+            entry = intervals.get(key)
             if entry is None:
-                intervals[name] = [chrom, start, end, 1]
+                intervals[key] = [start, end, 1]
             else:
-                if start < entry[1]:
-                    entry[1] = start
-                if end > entry[2]:
-                    entry[2] = end
-                entry[3] += 1
+                if start < entry[0]:
+                    entry[0] = start
+                if end > entry[1]:
+                    entry[1] = end
+                entry[2] += 1
     return intervals
 
 
 def parse_gene(gene, intervals, base_buffer):
     """Return (chr, start, end, count) of the gene or None if not found."""
-    entry = intervals.get(gene)
-    if entry is None:
+    matches = [(key, entry) for key, entry in intervals.items() if key[1] == gene]
+    if not matches:
         return None
-    chrom, start, end, count = entry
-    return chrom, start - base_buffer, end + base_buffer, count
+    chroms = sorted({key[0] for key, _entry in matches})
+    if len(chroms) > 1:
+        raise BedFormatError(
+            "ambiguous gene name {!r} occurs on multiple chromosomes: {}".format(
+                gene, ", ".join(chroms)
+            )
+        )
+    chrom = chroms[0]
+    _key, entry = matches[0]
+    start, end, count = entry
+    return chrom, max(0, start - base_buffer), end + base_buffer, count
 
 
 def parse_region(region):
@@ -123,6 +136,15 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--not-found-out", required=True)
     args = ap.parse_args()
+
+    if args.base_buffer < 0:
+        print(
+            "annotate_genes: error: --base-buffer must be >= 0, got {}".format(
+                args.base_buffer
+            ),
+            file=sys.stderr,
+        )
+        return 1
 
     gene_dict = {}
     with open(args.gene_list, newline="") as f:
@@ -150,15 +172,19 @@ def main():
     # find gtrack parameters for each gene and handle genes not found
     gene_annot_list = []
     remove_genes = []
-    for gene in genes:
-        if REGION_RE.match(gene):
-            gene_annot_list.append(parse_region(gene) + (gene_dict[gene],))
-        else:
-            tmp_val = parse_gene(gene, intervals, args.base_buffer)
-            if tmp_val is None:
-                remove_genes.append(gene)
+    try:
+        for gene in genes:
+            if REGION_RE.match(gene):
+                gene_annot_list.append(parse_region(gene) + (gene_dict[gene],))
             else:
-                gene_annot_list.append(tmp_val + (gene_dict[gene],))
+                tmp_val = parse_gene(gene, intervals, args.base_buffer)
+                if tmp_val is None:
+                    remove_genes.append(gene)
+                else:
+                    gene_annot_list.append(tmp_val + (gene_dict[gene],))
+    except BedFormatError as exc:
+        print("annotate_genes: error: {}".format(exc), file=sys.stderr)
+        return 1
 
     # save genes not found in the BED; remove a stale list when none are missing
     if remove_genes:

@@ -81,6 +81,10 @@ sc_metadata = "test/fixtures/sc_metadata"
 # unique group values of the sc metadata TSV col-2; consumed as track
 # groups together with config.samples_cohort (bulk groups)
 sc_groups = "g1,g2"
+# single-cell sample ids (must match [[values]] sc_sample); merge_sc_bams
+# restricts its inputs to this exact list so a removed sample's stale
+# sc_bams/<old>/ directory is never merged into the current group.
+sc_samples = "sc1,sc2"
 
 # IGV report (igv-reports), deactivated upstream (commented out of rule all)
 # — opt-in: set igv_report_enabled = true, then `-t igv_report`.
@@ -494,10 +498,13 @@ conda = "envs/sinto.yaml"
 # switches its inputs per wildcard: sc groups read sc_bams/, bulk groups read
 # the annotation 'bam' column — oxo-flow cannot switch inputs per wildcard, so
 # the sc variant is a separate rule writing the same merged_bams/ namespace)
+# No broad input glob: inputs are built from the declared config.sc_samples
+# list (kept in sync with [[values]] sc_sample) so removed samples' stale
+# sc_bams/<old>/ directories cannot be merged into the current group.
 [[rules]]
 name = "merge_sc_bams"
 description = "Merge the split BAMs of a single-cell group and index the merged BAM (samtools)"
-input = ["{config.result_path}/genome_tracks/sc_bams/*/{sc_group}.bam"]
+input = []
 output = ["{config.result_path}/genome_tracks/merged_bams/{sc_group}.bam"]
 log = "logs/rules/merge_sc_bams_{sc_group}.log"
 when = "config.sc_enabled"
@@ -508,7 +515,23 @@ out={output[0]}
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files
 rm -f "$out" "$out.bai"
-samtools merge -@ {threads} "$out" {input}
+samples="{config.sc_samples}"
+[ -n "$samples" ] || { echo "ERROR: config.sc_samples is empty" >&2; exit 1; }
+case "$samples" in
+  ,*|*,|*,,*) echo "ERROR: malformed config.sc_samples (empty entry): $samples" >&2; exit 1 ;;
+esac
+IFS=',' read -r -a sc_ids <<< "$samples"
+bamlist=()
+for s in "${sc_ids[@]}"; do
+  [ -n "$s" ] || { echo "ERROR: empty sample id in config.sc_samples" >&2; exit 1; }
+  if grep -q '/' <<< "$s" || [ "$s" = "." ] || [ "$s" = ".." ]; then
+    echo "ERROR: invalid sample id in config.sc_samples: $s" >&2; exit 1
+  fi
+  bam="{config.result_path}/genome_tracks/sc_bams/$s/{sc_group}.bam"
+  [ -s "$bam" ] || { echo "ERROR: missing single-cell split BAM for sample $s group {sc_group}: $bam" >&2; exit 1; }
+  bamlist+=("$bam")
+done
+samtools merge -@ {threads} "$out" "${bamlist[@]}"
 samtools quickcheck "$out"
 samtools index -@ {threads} -b "$out"
 [ -s "$out.bai" ] || { echo "missing index: $out.bai" >&2; exit 1; }

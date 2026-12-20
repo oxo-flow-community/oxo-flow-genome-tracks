@@ -9,5 +9,12 @@ dependencies:
   - pygenometracks=3.8
   - python=3.10.13
   - pip=24.0
+  # gtracks' Requires-Dist (deeptools, pyGenomeTracks, seaborn, pybedtools,
+  # gff2bed) are all conda-pinned here, so the pip step resolves no unpinned
+  # transitive wheel; gtracks itself is installed in hash-checking mode.
+  - seaborn=0.12.2
+  - pybedtools=0.10.0
+  - gff2bed=1.0.3
   - pip:
-    - gtracks==1.12.6
+    - --require-hashes
+    - gtracks==1.12.6 --hash=sha256:bf590a1eecea539f56a0c7f7f9e8852214d3f19113214f9126b77f08190c376c --hash=sha256:2adc873c91bdd2933dcd6c528858e0ccc51edf1ca1c952c6a86d131e56adff04

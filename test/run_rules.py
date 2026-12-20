@@ -481,16 +481,83 @@ def main():
                 src = scratch / "results/genome_tracks/sc_sinto/{}/{}.bam".format(sample, group)
                 assert out.read_bytes() == src.read_bytes() and out.stat().st_size > 0
 
+        # Removed samples / similarly prefixed directories left on disk must
+        # never enter merge_sc_bams: inputs come only from config.sc_samples.
+        for stale_dir in ("ghost", "sc1_extra", "sc10"):
+            for group in ("g1", "g2"):
+                stale_bam = scratch / "results/genome_tracks/sc_bams" / stale_dir / (group + ".bam")
+                stale_bam.parent.mkdir(parents=True, exist_ok=True)
+                stale_bam.write_text("STALE_" + stale_dir + "_" + group)
+
         h.reset_log()
-        for group, expected_inputs in (("g1", 2), ("g2", 2)):
+        for group in ("g1", "g2"):
             h.run_shell("merge_sc_bams_sc_group_" + group)
             h.check_file("results/genome_tracks/merged_bams/{}.bam".format(group))
             h.check_file("results/genome_tracks/merged_bams/{}.bam.bai".format(group))
         recs = [r for r in h.read_log() if r["tool"] == "samtools" and r.get("op") == "merge"]
         assert len(recs) == 2
+        expected_inputs = {
+            "g1": ["results/genome_tracks/sc_bams/{}/g1.bam".format(s) for s in ("sc1", "sc2")],
+            "g2": ["results/genome_tracks/sc_bams/{}/g2.bam".format(s) for s in ("sc1", "sc2")],
+        }
         for rec in recs:
-            assert len(rec["argv"]) == 6, rec["argv"]  # merge -@ 4 out in1 in2
-            assert all("sc_bams/" in t for t in rec["argv"][4:]), rec["argv"]
+            out = rec["argv"][3]
+            group = out.rsplit("/", 1)[-1].replace(".bam", "")
+            assert rec["argv"][4:] == expected_inputs[group], rec["argv"]
+            assert not any("ghost" in t or "sc1_extra" in t or "sc10" in t
+                           for t in rec["argv"][4:]), rec["argv"]
+        for group in ("g1", "g2"):
+            sc1 = (scratch / f"results/genome_tracks/sc_bams/sc1/{group}.bam").read_bytes()
+            sc2 = (scratch / f"results/genome_tracks/sc_bams/sc2/{group}.bam").read_bytes()
+            merged = (scratch / f"results/genome_tracks/merged_bams/{group}.bam").read_bytes()
+            assert merged == b"BAMSTUB\n" + sc1 + sc2, (group, merged)
+            assert b"STALE_" not in merged, group
+
+        # Sample-removal rerun: sc2 still exists on disk but is removed from
+        # config.sc_samples -> only sc1 is merged.
+        no_sc2 = shells["merge_sc_bams_sc_group_g1"].replace(
+            'samples="sc1,sc2"', 'samples="sc1"', 1)
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=no_sc2)
+        h.reset_log()
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=no_sc2)
+        removed_recs = [r for r in h.read_log()
+                        if r["tool"] == "samtools" and r.get("op") == "merge"]
+        assert len(removed_recs) == 1
+        assert removed_recs[0]["argv"][4:] == ["results/genome_tracks/sc_bams/sc1/g1.bam"]
+        assert "sc2" not in removed_recs[0]["argv"][4:]
+        sc1_g1 = (scratch / "results/genome_tracks/sc_bams/sc1/g1.bam").read_bytes()
+        merged_g1 = (scratch / "results/genome_tracks/merged_bams/g1.bam").read_bytes()
+        assert merged_g1 == b"BAMSTUB\n" + sc1_g1, merged_g1
+        assert b"STALE_" not in merged_g1 and b"SINTO_BAM g1 " in merged_g1
+
+        # Missing declared sample fails closed rather than silently skipping.
+        missing = shells["merge_sc_bams_sc_group_g1"].replace(
+            'samples="sc1,sc2"', 'samples="sc1,missing"', 1)
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=missing, expect=None)
+        assert p.returncode != 0 and "missing single-cell split BAM" in p.stderr, p.stderr
+        malformed = shells["merge_sc_bams_sc_group_g1"].replace(
+            'samples="sc1,sc2"', 'samples="sc1,"', 1)
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=malformed, expect=None)
+        assert p.returncode != 0 and "malformed config.sc_samples" in p.stderr, p.stderr
+        badpath = shells["merge_sc_bams_sc_group_g1"].replace(
+            'samples="sc1,sc2"', 'samples="sc1,../ghost"', 1)
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=badpath, expect=None)
+        assert p.returncode != 0 and "invalid sample id" in p.stderr, p.stderr
+
+        # Mutation: restoring the old broad sc_bams glob merges stale dirs.
+        mut = re.sub(
+            r'samples=.*?samtools merge -@ 4 "\$out" "\$\{bamlist\[@\]\}"',
+            'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g1.bam',
+            shells["merge_sc_bams_sc_group_g1"], count=1, flags=re.S)
+        assert "bamlist" not in mut and "sc_bams/*/g1.bam" in mut
+        h.reset_log()
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=mut)
+        mut_recs = [r for r in h.read_log()
+                    if r["tool"] == "samtools" and r.get("op") == "merge"]
+        assert len(mut_recs) == 1
+        assert any("ghost/g1.bam" in t for t in mut_recs[0]["argv"][4:]), mut_recs[0]
+        mut_merged = (scratch / "results/genome_tracks/merged_bams/g1.bam").read_bytes()
+        assert b"STALE_ghost_g1" in mut_merged and b"STALE_sc10_g1" in mut_merged
         for group in ("g1", "g2"):
             h.run_shell("coverage_sc_sc_group_" + group)
             bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))

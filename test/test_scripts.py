@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit, audit and mutation-sensitivity tests for genome-tracks helper scripts."""
 import gzip
+import importlib.util
 import json
 import os
 import re
@@ -100,6 +101,70 @@ class TestAnnotateGenes(unittest.TestCase):
             self.assertIn(needle, proc.stderr, name)
             self.assertIn(name + ":1:", proc.stderr, name)
             self.assertFalse(out.exists(), name)
+
+    def test_gene_near_contig_start_is_clamped_to_zero(self):
+        bed = self.tmp / "near_start.bed"
+        bed.write_text("chr1\t100\t500\tNearStart\t0\t+\t100\t500\t0\t1\t400,\t0,\n")
+        gene_list = self.tmp / "near_genes.csv"
+        gene_list.write_text("gene_region,ymax\nNearStart,5\n")
+        proc, out, _ = self.invoke(bed, "near.tsv", gene_list=gene_list)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out.read_text(), "NearStart\tchr1\t0\t2500\t1\t5\n")
+
+        # Mutation: dropping the lower clamp reproduces the old negative start.
+        mutated = self.tmp / "mutated_clamp.py"
+        src = (SCRIPTS / "annotate_genes.py").read_text()
+        self.assertIn("max(0, start - base_buffer)", src)
+        mutated.write_text(src.replace("max(0, start - base_buffer)",
+                                       "start - base_buffer"))
+        proc_mut, out_mut, _ = self.invoke(
+            bed, "near-mut.tsv", gene_list=gene_list, script=mutated)
+        self.assertEqual(proc_mut.returncode, 0, proc_mut.stderr)
+        self.assertIn("\t-1900\t", out_mut.read_text())
+
+    def test_duplicate_gene_across_chromosomes_is_rejected(self):
+        bed = self.tmp / "dup.bed"
+        bed.write_text(
+            "chr1\t100\t200\tDup\t0\t+\t100\t200\t0\t1\t100,\t0,\n"
+            "chr2\t300\t400\tDup\t0\t+\t300\t400\t0\t1\t100,\t0,\n"
+            "chr1\t1000\t1200\tTmem26\t0\t+\t1000\t1200\t0\t1\t200,\t0,\n"
+        )
+        gene_list = self.tmp / "dup_genes.csv"
+        gene_list.write_text("gene_region,ymax\nDup,5\n")
+        proc, out, _ = self.invoke(bed, "dup.tsv", gene_list=gene_list)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ambiguous gene name 'Dup' occurs on multiple chromosomes", proc.stderr)
+        self.assertIn("chr1, chr2", proc.stderr)
+        self.assertFalse(out.exists())
+
+        # An ambiguous name that is NOT requested must not reject another gene.
+        other_list = self.tmp / "other_genes.csv"
+        other_list.write_text("gene_region,ymax\nTmem26,3\n")
+        proc_ok, out_ok, _ = self.invoke(bed, "dup-other.tsv", gene_list=other_list)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertEqual(out_ok.read_text(), "Tmem26\tchr1\t0\t3200\t1\t3\n")
+
+        # Mutation: disabling the cross-chromosome rejection accepts one locus.
+        mutated = self.tmp / "mutated_dup.py"
+        src = (SCRIPTS / "annotate_genes.py").read_text()
+        self.assertIn("if len(chroms) > 1:", src)
+        mutated.write_text(src.replace("if len(chroms) > 1:", "if False:"))
+        proc_mut, out_mut, _ = self.invoke(
+            bed, "dup-mut.tsv", gene_list=gene_list, script=mutated)
+        self.assertEqual(proc_mut.returncode, 0, proc_mut.stderr)
+        self.assertTrue(out_mut.exists())
+
+    def test_negative_base_buffer_is_rejected(self):
+        out = self.tmp / "negbuf.tsv"
+        nf = self.tmp / "negbuf-notfound.csv"
+        proc = run([PY, str(SCRIPTS / "annotate_genes.py"),
+                    "--gene-list", str(self.gene_list),
+                    "--genome-bed", str(self.plain_bed),
+                    "--base-buffer", "-1", "--out", str(out),
+                    "--not-found-out", str(nf)])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--base-buffer must be >= 0", proc.stderr)
+        self.assertFalse(out.exists())
 
     def test_all_genes_missing_fails_closed(self):
         missing = self.tmp / "missing.csv"
@@ -274,7 +339,8 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         expected = {
             "pygenometracks.yaml": {
                 "samtools": "1.19.2", "deeptools": "3.5.5", "pygenometracks": "3.8",
-                "python": "3.10.13", "pip": "24.0",
+                "python": "3.10.13", "pip": "24.0", "seaborn": "0.12.2",
+                "pybedtools": "0.10.0", "gff2bed": "1.0.3",
             },
             "sinto.yaml": {
                 "sinto": "0.10.0", "setuptools": "80.9.0",
@@ -294,12 +360,70 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                 self.assertIsNotNone(m, f"{name}: unpinned conda dep {dep!r}")
                 pins[m.group(1)] = m.group(2)
             self.assertEqual(pins, want, name)
-            for dep in pip:
-                m = re.fullmatch(r"([A-Za-z0-9_.-]+)==([0-9][A-Za-z0-9._-]*)", dep)
-                self.assertIsNotNone(m, f"{name}: unpinned pip dep {dep!r}")
-                self.assertEqual(dep, "gtracks==1.12.6", name)
-        self.assertEqual(parse_env_spec(ENVS / "pygenometracks.yaml")[1],
-                         ["gtracks==1.12.6"])
+            if pip:
+                self.assertEqual(pip[0], "--require-hashes", name)
+                self.assertEqual(len(pip), 2, name)
+                self.assertTrue(pip[1].startswith("gtracks==1.12.6 "), name)
+            else:
+                self.assertEqual(pip, [], name)
+
+    def test_pip_lock_closure_and_hashes(self):
+        spec = importlib.util.spec_from_file_location(
+            "check_env_solve", ROOT / "test" / "check_env_solve.py")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        path = ENVS / "pygenometracks.yaml"
+        channels, conda, pip = check.parse_env_spec(path)
+        info = check.audit_pip_closure(path, conda, pip)
+        self.assertEqual(list(info["requirements"]), ["gtracks"])
+        gtracks = info["requirements"]["gtracks"]
+        self.assertEqual(gtracks["version"], "1.12.6")
+        self.assertEqual(gtracks["hashes"], [
+            "sha256:2adc873c91bdd2933dcd6c528858e0ccc51edf1ca1c952c6a86d131e56adff04",
+            "sha256:bf590a1eecea539f56a0c7f7f9e8852214d3f19113214f9126b77f08190c376c",
+        ])
+        self.assertEqual(info["requires_dist"], [
+            "deeptools", "gff2bed", "pybedtools", "pygenometracks", "seaborn",
+        ])
+        proc = run([PY, str(ROOT / "test" / "check_env_solve.py"), "--offline"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("PIP LOCK OK", proc.stdout)
+        self.assertIn("PASS (offline)", proc.stdout)
+
+    def test_pip_lock_mutations_are_rejected(self):
+        spec = importlib.util.spec_from_file_location(
+            "check_env_solve_mut", ROOT / "test" / "check_env_solve.py")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        with tempfile.TemporaryDirectory(prefix="pip-lock-") as tmp:
+            tmp = Path(tmp)
+            base_env = (ENVS / "pygenometracks.yaml").read_text()
+            base_lock = (ENVS / "pygenometracks-pip-lock.txt").read_text()
+            cases = [
+                ("missing-require-hashes", base_env.replace("    - --require-hashes\n", ""),
+                 base_lock, "lacks --require-hashes"),
+                ("missing-require-hashes-lock", base_env,
+                 base_lock.replace("\n--require-hashes\n", "\n", 1),
+                 "lock file lacks --require-hashes"),
+                ("missing-conda-dep", base_env.replace("  - seaborn=0.12.2\n", ""),
+                 base_lock, "Requires-Dist not supplied"),
+                ("missing-hash", base_env,
+                 base_lock.replace(
+                     " --hash=sha256:2adc873c91bdd2933dcd6c528858e0ccc51edf1ca1c952c6a86d131e56adff04",
+                     ""), "differ from"),
+                ("unpinned-lock", base_env,
+                 base_lock.replace("gtracks==1.12.6", "gtracks"),
+                 "exact name==version"),
+            ]
+            for name, env_text, lock_text, needle in cases:
+                env_path = tmp / f"{name}.yaml"
+                lock_path = tmp / f"{name}-pip-lock.txt"
+                env_path.write_text(env_text)
+                lock_path.write_text(lock_text)
+                _, conda, pip = check.parse_env_spec(env_path)
+                with self.assertRaises(ValueError) as ctx:
+                    check.audit_pip_closure(env_path, conda, pip)
+                self.assertIn(needle, str(ctx.exception), name)
 
     def test_unpinned_dependency_mutation_is_rejected(self):
         pin_re = r"([A-Za-z0-9_.-]+)=([0-9][A-Za-z0-9._-]*)"
@@ -321,8 +445,10 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         reqs = " ".join(meta["installation"]["requirements"])
         for needle in ("samtools 1.19.2", "sinto 0.10.0", "setuptools 80.9.0",
                        "samtools 1.18", "python 3.10.8", "python 3.10.13",
-                       "python 3.8.19"):
+                       "python 3.8.19", "seaborn 0.12.2", "pybedtools 0.10.0",
+                       "gff2bed 1.0.3", "gtracks 1.12.6", "--require-hashes"):
             self.assertIn(needle, reqs)
+        self.assertIn("0.36.1", meta["installation"]["engine"])
         self.assertNotEqual(meta.get("rating"), "live-verified")
         verification = meta.get("verification")
         self.assertIsInstance(verification, dict)
@@ -332,9 +458,44 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertIn("two-stage", not_live)
         self.assertIn("env_export", not_live)
         solves = verification.get("env_solve_check", {})
+        self.assertIn("pip-lock", solves.get("method", ""))
         self.assertIn("linux-64", solves.get("method", ""))
         for env_name in ("igv_reports.yaml", "pygenometracks.yaml", "sinto.yaml"):
             self.assertIn("packages", solves.get(env_name, ""), env_name)
+
+    def test_ci_pins_engine_asset_and_checksum(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+        url = ("https://github.com/Traitome/oxo-flow/releases/download/"
+               "v0.36.1/oxo-flow-v0.36.1-x86_64-unknown-linux-gnu.tar.gz")
+        digest = "bd5bd067a211aea105c5c8ddb33ab4e17fa243f7a1b9669b13aed504775b158f"
+
+        def pinned(text):
+            return (url in text
+                    and digest + '  oxo-flow.tar.gz" | sha256sum -c -' in text
+                    and "releases/latest" not in text
+                    and "oxo-flow-latest" not in text)
+
+        self.assertTrue(pinned(ci))
+        # Mutation: the former floating URL + unverified download fails.
+        floating = ("https://github.com/Traitome/oxo-flow/releases/latest/download/"
+                    "oxo-flow-latest-x86_64-unknown-linux-gnu.tar.gz")
+        mutant = ci.replace(url, floating).replace(
+            '          echo "' + digest + '  oxo-flow.tar.gz" | sha256sum -c -\n', "")
+        self.assertFalse(pinned(mutant))
+        self.assertIn("releases/latest", mutant)
+        self.assertNotIn("sha256sum -c", mutant)
+
+    def test_sc_samples_config_matches_values_list(self):
+        wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
+        sc_samples = [v["values"] for v in wf["values"] if v["name"] == "sc_sample"]
+        sc_groups = [v["values"] for v in wf["values"] if v["name"] == "sc_group"]
+        self.assertEqual(len(sc_samples), 1)
+        self.assertEqual(len(sc_groups), 1)
+        self.assertEqual(wf["config"]["sc_samples"].split(","), sc_samples[0])
+        self.assertEqual(wf["config"]["sc_groups"].split(","), sc_groups[0])
+        merge = next(r for r in wf["rules"] if r["name"] == "merge_sc_bams")
+        self.assertEqual(merge.get("input", []), [])
+        self.assertIn("config.sc_samples", merge["shell"])
 
     def test_no_container_directives_and_expected_envs(self):
         text = (ROOT / "main.oxoflow").read_text()
