@@ -40,7 +40,10 @@ sample_annotation = "test/fixtures/annotation.csv"
 bam_dir = "test/fixtures/bams"
 email = "sreichl@cemm.at"
 genome = "mm10"
-bamCoverage_parameters = "-p max --binSize 10  --normalizeUsing RPGC --effectiveGenomeSize 2407883318"
+# Rule CPU count is appended as `-p {threads}` by coverage/coverage_sc.
+# Upstream's `-p max` ignores the rule's 4-thread allocation and oversubscribes
+# the job's CPUs; a `-p` supplied here is overridden by the rule's trailing flag.
+bamCoverage_parameters = "--binSize 10  --normalizeUsing RPGC --effectiveGenomeSize 2407883318"
 gene_list = "test/fixtures/genes.csv"
 genome_bed = "test/fixtures/genome_bed/ref.bed.gz"
 x_axis = "bottom"
@@ -174,7 +177,7 @@ log="$out.log"
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files
 rm -f "$out" "$log"
-if ! bamCoverage --bam "{input[0]}" {config.bamCoverage_parameters} -o "$out" > "$log" 2>&1; then
+if ! bamCoverage --bam "{input[0]}" {config.bamCoverage_parameters} -p {threads} -o "$out" > "$log" 2>&1; then
   cat "$log" >&2
   rm -f "$out"
   echo "bamCoverage failed for {input[0]}" >&2
@@ -512,6 +515,13 @@ depends_on = ["split_sc_bam"]
 shell = """
 set -euo pipefail
 out={output[0]}
+# Fail before touching the shared output paths if an sc group collides with
+# a bulk group: merge_bams/merge_sc_bams share merged_bams/, and a collision
+# would let two rules produce (and delete) the same BAM.
+bulk_groups="{config.samples_cohort}"
+case ",$bulk_groups," in
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_cohort ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+esac
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files
 rm -f "$out" "$out.bai"
@@ -560,10 +570,16 @@ shell = """
 set -euo pipefail
 out={output[0]}
 log="$out.log"
+# Same shared-namespace guard as merge_sc_bams (bigWigs/ is shared with the
+# bulk coverage rule); fail before deleting a bulk bigWig on a name collision.
+bulk_groups="{config.samples_cohort}"
+case ",$bulk_groups," in
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_cohort ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+esac
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files
 rm -f "$out" "$log"
-if ! bamCoverage --bam "{input[0]}" {config.bamCoverage_parameters} -o "$out" > "$log" 2>&1; then
+if ! bamCoverage --bam "{input[0]}" {config.bamCoverage_parameters} -p {threads} -o "$out" > "$log" 2>&1; then
   cat "$log" >&2
   rm -f "$out"
   echo "bamCoverage failed for {input[0]}" >&2

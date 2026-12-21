@@ -225,6 +225,25 @@ for r in coverage_cohort_untreated coverage_cohort_treated \
   done
 done
 
+echo "==> debug: bamCoverage uses rule threads (4), never -p max"
+for r in coverage_cohort_untreated coverage_cohort_treated \
+         coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -Fq -- '--effectiveGenomeSize 2407883318 -p 4 -o "$out"' || { echo "$r missing bamCoverage -p {threads}"; exit 1; }
+  if printf '%s\n' "$block" | grep -Fq -- '-p max'; then echo "$r still uses bamCoverage -p max"; exit 1; fi
+done
+
+echo "==> debug: sc rules guard against bulk group-name collisions before deleting outputs"
+for r in merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
+         coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -Fq 'bulk_groups="untreated,treated"' || { echo "$r missing bulk group list"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'collides with a bulk group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
+  guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a bulk group' | cut -d: -f1)
+  rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
+  [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r collision guard must precede stale-output removal"; exit 1; }
+done
+
 echo "==> debug: plot_tracks uses bulk+sc track groups, never derived samples_list"
 plot_block=$(rule_block "plot_tracks_Tmem26" "$TMPOXO/debug.txt")
 printf '%s\n' "$plot_block" | grep -Fq 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "plot_tracks group source changed"; exit 1; }

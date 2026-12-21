@@ -420,6 +420,10 @@ def main():
             bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))
             assert bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
             h.check_file("results/genome_tracks/bigWigs/{}.bw.log".format(group))
+            rec = [r for r in h.read_log()
+                   if r["tool"] == "bamCoverage" and r.get("out") == str(bw.relative_to(scratch))][-1]
+            assert "-p" in rec["argv"] and rec["argv"][rec["argv"].index("-p") + 1] == "4", rec
+            assert "max" not in rec["argv"], rec
         stale = scratch / "results/genome_tracks/bigWigs/untreated.bw"
         stale_log = scratch / "results/genome_tracks/bigWigs/untreated.bw.log"
         stale.write_bytes(b"STALE_BW")
@@ -530,6 +534,29 @@ def main():
         assert merged_g1 == b"BAMSTUB\n" + sc1_g1, merged_g1
         assert b"STALE_" not in merged_g1 and b"SINTO_BAM g1 " in merged_g1
 
+        # Bulk/sc group collision guard: an sc group equal to a bulk group must
+        # fail before touching the shared merged_bams/ output.
+        guard_bam = scratch / "results/genome_tracks/merged_bams/g1.bam"
+        guard_bai = scratch / "results/genome_tracks/merged_bams/g1.bam.bai"
+        saved_bam, saved_bai = guard_bam.read_bytes(), guard_bai.read_bytes()
+        colliding = shells["merge_sc_bams_sc_group_g1"].replace(
+            'bulk_groups="untreated,treated"', 'bulk_groups="g1,treated"', 1)
+        assert colliding != shells["merge_sc_bams_sc_group_g1"]
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=colliding, expect=None)
+        assert p.returncode != 0 and "collides with a bulk group" in p.stderr, p.stderr
+        assert guard_bam.read_bytes() == saved_bam and guard_bai.read_bytes() == saved_bai, (
+            "collision guard must run before stale-output removal")
+        # Mutation self-test: deleting the guard lets the colliding merge run
+        # and overwrite the shared bulk output, so the runtime check is real.
+        start = colliding.index('bulk_groups="g1,treated"')
+        end = colliding.index("esac\n", start) + len("esac\n")
+        no_guard = colliding[:start] + colliding[end:]
+        p_mut = h.run_shell("merge_sc_bams_sc_group_g1", shell=no_guard, expect=None)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert guard_bam.read_bytes() != saved_bam
+        guard_bam.write_bytes(saved_bam)
+        guard_bai.write_bytes(saved_bai)
+
         # Missing declared sample fails closed rather than silently skipping.
         missing = shells["merge_sc_bams_sc_group_g1"].replace(
             'samples="sc1,sc2"', 'samples="sc1,missing"', 1)
@@ -562,6 +589,21 @@ def main():
             h.run_shell("coverage_sc_sc_group_" + group)
             bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))
             assert bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+            rec = [r for r in h.read_log()
+                   if r["tool"] == "bamCoverage" and r.get("out") == str(bw.relative_to(scratch))][-1]
+            assert "-p" in rec["argv"] and rec["argv"][rec["argv"].index("-p") + 1] == "4", rec
+            assert "max" not in rec["argv"], rec
+        # collision guard on sc coverage: fail before removing a bulk bigWig
+        sc_bw = scratch / "results/genome_tracks/bigWigs/g1.bw"
+        sc_log = scratch / "results/genome_tracks/bigWigs/g1.bw.log"
+        saved_bw, saved_log = sc_bw.read_bytes(), sc_log.read_bytes()
+        colliding_cov = shells["coverage_sc_sc_group_g1"].replace(
+            'bulk_groups="untreated,treated"', 'bulk_groups="g1,treated"', 1)
+        assert colliding_cov != shells["coverage_sc_sc_group_g1"]
+        p = h.run_shell("coverage_sc_sc_group_g1", shell=colliding_cov, expect=None)
+        assert p.returncode != 0 and "collides with a bulk group" in p.stderr, p.stderr
+        assert sc_bw.read_bytes() == saved_bw and sc_log.read_bytes() == saved_log, (
+            "coverage_sc collision guard must run before stale-output removal")
         # fail-closed on sc coverage as well
         bw = scratch / "results/genome_tracks/bigWigs/g1.bw"
         bw.write_bytes(b"STALE")

@@ -44,7 +44,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-12-20",
+  "updated": "2026-12-21",
   "domain": "genomics",
   "tags": ["epigenomics", "genome-tracks", "bigwig", "coverage", "visualization", "ucsc-hub", "deeptools", "pygenometracks", "snakemake", "single-cell", "sinto", "igv"],
   "scope": ["merge_bams", "coverage", "annotate_genes", "plot_tracks", "ucsc_hub", "split_sc_bam_sinto", "split_sc_bam", "merge_sc_bams", "coverage_sc", "make_bed", "igv_report", "annot_export", "gene_list_export", "config_export", "env_export_pygenometracks", "env_export_sinto", "env_export_igv_reports"],
@@ -60,9 +60,9 @@
       "sample annotation CSV with a group column (sample_annotation; group values drive merge/coverage/hub fan-out)",
       "gene list CSV with gene_region,ymax columns (gene_list; gene symbols or chr:start-end regions)",
       "genome BED for gene annotation (genome_bed, plain or gzipped; 12-column UCSC layout expected, e.g. ref.bed.gz; header/blank lines skipped, malformed rows fail clearly); no genome FASTA or annotation GTF required",
-      "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group, and config.sc_samples must list the same ids as [[values]] sc_sample (merge_sc_bams builds exact inputs from it)",
+      "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group, and config.sc_samples must list the same ids as [[values]] sc_sample (merge_sc_bams builds exact inputs from it); sc group names must be disjoint from bulk group names (merge_sc_bams/coverage_sc fail closed on a collision)",
       "compute: up to 4 CPUs / 4 GB per rule (samtools merge, bamCoverage and sinto filterbarcodes at threads=4/4000M); helper rules and the per-group split_sc_bam publisher need 1 CPU / 1 GB; igv_report is fixed at the upstream 8000 MB minimum",
-      "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, pytest 8.3.5, gtracks 1.12.6 via pip --require-hashes with wheel/sdist sha256 lock; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3",
+      "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, pytest 8.3.5, gtracks 1.12.6 via pip --require-hashes with wheel/sdist sha256 lock; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3 (3.8+; config_export uses tomllib on 3.11+ and an embedded stdlib reader for [config] on older pythons)",
       "disk: results/ for merged BAMs, bigWigs, track plots, the UCSC hub, single-cell split staging (sc_sinto/) and the IGV report"
     ]
   },
