@@ -225,6 +225,39 @@ for r in coverage_cohort_untreated coverage_cohort_treated \
   done
 done
 
+echo "==> debug: bulk rules fail closed on sc-group collisions before stale clearing"
+for r in merge_bams_cohort_untreated coverage_cohort_untreated; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -Fq 'python3 scripts/export_config.py --sc-group-names main.oxoflow' || { echo "$r missing bulk/sc guard helper"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'collides with a single-cell group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
+  guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a single-cell group' | cut -d: -f1)
+  rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
+  [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r bulk guard must precede stale-output removal"; exit 1; }
+done
+
+echo "==> debug: bamCoverage uses rule threads (4), never -p max"
+for r in coverage_cohort_untreated coverage_cohort_treated \
+         coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -Fq -- '--effectiveGenomeSize 2407883318 -p 4 -o "$out"' || { echo "$r missing bamCoverage -p {threads}"; exit 1; }
+  if printf '%s\n' "$block" | grep -Fq -- '-p max'; then echo "$r still uses bamCoverage -p max"; exit 1; fi
+done
+
+echo "==> debug: sc rules guard against bulk group-name collisions before deleting outputs"
+for r in merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
+         coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -Fq 'python3 scripts/export_config.py --runtime-bulk-samples main.oxoflow "$all_samples" "$pair_ids"' || { echo "$r missing runtime/declared bulk-sample guard helper"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'pair_id $_p collides with a bulk sample name' || { echo "$r missing pair/bulk overlap fail-closed guard"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'runtime samples_list/pairs_list overlap' || { echo "$r missing runtime pair/sample ambiguity guard"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"' || { echo "$r missing fallback samples_list guard source"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'pair_ids="Tmem26,chr1-1000-2000"' || { echo "$r missing fallback pairs_list guard source"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'collides with a bulk group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
+  guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a bulk group' | cut -d: -f1)
+  rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
+  [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r collision guard must precede stale-output removal"; exit 1; }
+done
+
 echo "==> debug: plot_tracks uses bulk+sc track groups, never derived samples_list"
 plot_block=$(rule_block "plot_tracks_Tmem26" "$TMPOXO/debug.txt")
 printf '%s\n' "$plot_block" | grep -Fq 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "plot_tracks group source changed"; exit 1; }
@@ -273,5 +306,8 @@ python3 -B test/check_env_solve.py
 
 echo "==> execute rendered rule shells with deterministic stubs + mutation checks"
 OXO="$OXO" python3 -B test/run_rules.py
+
+echo "==> real-engine external --workdir and runtime --samples checks (stubs; envs removed in temp copy)"
+OXO="$OXO" python3 -B test/engine_workdir_checks.py
 
 echo "PASS"

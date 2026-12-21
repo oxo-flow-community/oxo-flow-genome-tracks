@@ -307,6 +307,155 @@ class TestExportConfig(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("usage:", proc.stderr)
 
+    def _load_module(self):
+        spec = importlib.util.spec_from_file_location(
+            "export_config_under_test", SCRIPTS / "export_config.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_fallback_parser_matches_tomllib_on_workflow(self):
+        mod = self._load_module()
+        text = (ROOT / "main.oxoflow").read_text()
+        self.assertEqual(mod.parse_config_fallback(text),
+                         tomllib.loads(text)["config"])
+
+    def test_fallback_parser_handles_toml_subset_and_rejects_garbage(self):
+        mod = self._load_module()
+        sample = (
+            "[defaults]\n"
+            "time_limit = \"24h\"  # ignored table\n"
+            "\n"
+            "[config] # the exported table\n"
+            "plain = \"hello # not a comment\" # real comment\n"
+            'escaped = "tab\\tquote\\\"end"\n'
+            "literal = 'single # raw'\n"
+            "enabled = true\n"
+            "disabled = false\n"
+            "count = 42\n"
+            "ratio = 0.25\n"
+            "items = [\n"
+            "  \"a\",  # first\n"
+            "  \"b\",\n"
+            "  [1, 2],\n"
+            "]\n"
+            "[config.nested]\n"
+            "not_config = 1\n"
+            "[[values]]\n"
+            "name = \"sc\"\n"
+        )
+        expected = tomllib.loads(sample)["config"]
+        self.assertEqual(mod.parse_config_fallback(sample), expected)
+        self.assertEqual(expected["plain"], "hello # not a comment")
+        self.assertEqual(expected["items"], ["a", "b", [1, 2]])
+        self.assertEqual(mod.parse_config_fallback(
+            "[config]\nkey = [\"x\",]\n"), {"key": ["x"]})
+        with self.assertRaises(ValueError):
+            mod.parse_config_fallback("[config]\nbad = @nope\n")
+        with self.assertRaises(ValueError):
+            mod.parse_config_fallback("[config]\nkey = \"unterminated\n")
+        with self.assertRaises(ValueError):
+            mod.parse_config_fallback("[config]\nkey = [1, 2\n")
+
+    def test_runs_without_tomllib_like_python_310_system(self):
+        with tempfile.TemporaryDirectory(prefix="export-no-tomllib-") as tmp:
+            # Shadow the stdlib tomllib (Python 3.11+) with a module that
+            # raises exactly like Python 3.8/3.10: the script must fall back
+            # to its embedded stdlib parser and produce identical JSON.
+            shim = Path(tmp) / "tomllib.py"
+            shim.write_text("raise ModuleNotFoundError(\"No module named 'tomllib'\")\n")
+            out = Path(tmp) / "config.json"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = tmp + os.pathsep + env.get("PYTHONPATH", "")
+            proc = subprocess.run(
+                [PY, str(SCRIPTS / "export_config.py"),
+                 str(ROOT / "main.oxoflow"), str(out)],
+                capture_output=True, text=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            expected = tomllib.loads((ROOT / "main.oxoflow").read_text())["config"]
+            self.assertEqual(json.loads(out.read_text()), expected)
+            self.assertEqual(expected["project_name"], "myData")
+            # Fallback path also handles constructs the old reader used to
+            # drop/corrupt and fails closed on invalid TOML.
+            cases = [
+                ("aot", '[[config.items]]\nname = "x"\n',
+                 {"items": [{"name": "x"}]}),
+                ("quoted_header", '["config"]\na = 1\n', {"a": 1}),
+                ("quoted_dotted", '[config."sub.key"]\na = 1\n',
+                 {"sub.key": {"a": 1}}),
+                ("inline", '[config]\na = { x = 1, y = "z" }\n',
+                 {"a": {"x": 1, "y": "z"}}),
+                ("multiline", '[config]\na = """\nhello\nworld"""\n',
+                 {"a": "hello\nworld"}),
+                ("crlf", "[config]\r\na = 1\r\nb = [2,\r\n3]\r\n",
+                 {"a": 1, "b": [2, 3]}),
+            ]
+            for name, text, want in cases:
+                wf = Path(tmp) / (name + ".oxoflow")
+                wf.write_bytes(text.encode("utf-8"))
+                case_out = Path(tmp) / (name + ".json")
+                proc = subprocess.run(
+                    [PY, str(SCRIPTS / "export_config.py"),
+                     str(wf), str(case_out)],
+                    capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, 0,
+                                 "{}: {}".format(name, proc.stderr))
+                self.assertEqual(json.loads(case_out.read_text()), want, name)
+            for name, text in (
+                    ("dup", "[config]\na = 1\na = 2\n"),
+                    ("underscore", "[config]\na = 1__0\n"),
+                    ("cr_lines", "[config]\na = 1\rb = 2\r"),
+                    ("cr_comment", "[config]\na = 1 # c\rb = 2\r"),
+                    ("cr_multiline", "a = '''x\ry'''\n")):
+                wf = Path(tmp) / (name + ".oxoflow")
+                wf.write_bytes(text.encode("utf-8"))
+                case_out = Path(tmp) / (name + ".json")
+                proc = subprocess.run(
+                    [PY, str(SCRIPTS / "export_config.py"),
+                     str(wf), str(case_out)],
+                    capture_output=True, text=True, env=env)
+                self.assertNotEqual(proc.returncode, 0, name)
+                self.assertIn("invalid TOML", proc.stderr, name)
+                self.assertFalse(case_out.exists(), name)
+
+    def test_helper_scripts_are_python38_syntax_and_tomllib_guarded(self):
+        import ast
+        for name in ("export_config.py", "annotate_genes.py", "ucsc_hub.py"):
+            src = (SCRIPTS / name).read_text()
+            ast.parse(src, feature_version=(3, 8))
+        src = (SCRIPTS / "export_config.py").read_text()
+        tree = ast.parse(src)
+
+        def imports_tomllib(node):
+            if isinstance(node, ast.Import):
+                return any(a.name == "tomllib" or a.name.startswith("tomllib.")
+                           for a in node.names)
+            if isinstance(node, ast.ImportFrom):
+                return (node.module == "tomllib"
+                        or (node.module or "").startswith("tomllib."))
+            return False
+
+        top_imports = [n for n in tree.body if imports_tomllib(n)]
+        self.assertEqual(top_imports, [],
+                         "tomllib must not be imported outside the fallback guard")
+        guarded = False
+        for node in tree.body:
+            if not isinstance(node, ast.Try):
+                continue
+            imports = any(imports_tomllib(x) for x in node.body)
+            catches = any(
+                h.type is not None and isinstance(h.type, ast.Name)
+                and h.type.id == "ModuleNotFoundError"
+                for h in node.handlers)
+            if imports and catches:
+                guarded = True
+        self.assertTrue(guarded, "export_config must guard tomllib with "
+                                 "try/except ModuleNotFoundError")
+        # Mutation: an unguarded top-level ``from tomllib import loads`` is
+        # detected by the same AST check.
+        bad_tree = ast.parse("from tomllib import loads\n")
+        self.assertTrue(any(imports_tomllib(n) for n in bad_tree.body))
+
 
 def parse_env_spec(path):
     """Return (conda deps, pip deps) from the simple env YAML files."""
@@ -489,6 +638,101 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertIn("releases/latest", mutant)
         self.assertNotIn("sha256sum -c", mutant)
 
+    def test_sc_and_bulk_group_names_are_disjoint_and_guarded(self):
+        wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
+        bulk = [s for g in wf["sample_groups"] for s in g["samples"]]
+        sc_values = [v for entry in wf["values"]
+                     if entry["name"] == "sc_group" for v in entry["values"]]
+        sc_cfg = [s for s in wf["config"]["sc_groups"].split(",") if s]
+        self.assertEqual(sorted(sc_cfg), sorted(sc_values))
+        self.assertFalse(set(bulk) & set(sc_cfg),
+                         "bulk/sc group names overlap: {} vs {}".format(bulk, sc_cfg))
+        self.assertFalse(set(bulk) & set(sc_values))
+        # Guard-check all bulk samples across EVERY [[sample_groups]] entry
+        # from the explicit workflow declarations, failing closed on
+        # pair_id/bulk collisions and duplicate identifiers.
+        self.assertEqual(wf["config"].get("pairs_list"), "",
+                         "pairs_list template default missing")
+        rules = {r["name"]: r for r in wf["rules"]}
+        for name in ("merge_bams", "coverage"):
+            shell = rules[name]["shell"]
+            self.assertIn("main.oxoflow", rules[name].get("input", []), name)
+            self.assertIn("scripts/export_config.py",
+                          rules[name].get("input", []), name)
+            self.assertIn(
+                "python3 scripts/export_config.py --sc-group-names "
+                "main.oxoflow", shell, name)
+            self.assertIn("collides with a single-cell group", shell, name)
+            self.assertIn('{config.sc_enabled}', shell, name)
+            self.assertLess(shell.index("collides with a single-cell group"),
+                            shell.index('rm -f "$out"'),
+                            name + ": bulk guard must precede stale-output removal")
+        for name in ("merge_sc_bams", "coverage_sc"):
+            shell = rules[name]["shell"]
+            self.assertIn("main.oxoflow", rules[name].get("input", []), name)
+            self.assertIn("scripts/export_config.py",
+                          rules[name].get("input", []), name)
+            self.assertIn(
+                'python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"', shell, name)
+            self.assertIn(
+                "[ -f main.oxoflow ] && [ -f scripts/export_config.py ]",
+                shell, name)
+            self.assertIn('all_samples="{config.samples_list}"', shell, name)
+            self.assertIn('pair_ids="{config.pairs_list}"', shell, name)
+            self.assertIn('{config.samples_cohort}', shell, name)
+            self.assertIn("*\",{sc_group},\"*", shell, name)
+            self.assertIn("collides with a bulk group", shell, name)
+            self.assertIn("pair_id $_p collides with a bulk sample name",
+                          shell, name)
+            self.assertIn(
+                "runtime samples_list/pairs_list overlap", shell, name)
+            self.assertIn('bulk_groups="${bulk_groups:+$bulk_groups,}$_name"',
+                          shell, name)
+            self.assertLess(shell.index("collides with a bulk group"),
+                            shell.index('rm -f "$out"'),
+                            name + ": collision guard must run before stale-output removal")
+            # Mutation: reverting to the old static-only helper (ignoring
+            # runtime samples_list/pairs_list) is detected.
+            fragile = shell.replace(
+                'python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"',
+                "python3 scripts/export_config.py --bulk-samples main.oxoflow")
+            self.assertNotIn(
+                'python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"', fragile, name)
+
+    def test_readme_does_not_claim_bulk_coverage_collision_guard(self):
+        readme = (ROOT / "README.md").read_text()
+        old_claim = "and bulk/sc collision guard as bulk `coverage`"
+        old_none = "bulk `coverage` itself has no collision guard"
+        self.assertNotIn(old_claim, readme)
+        self.assertNotIn(old_none, readme)
+        self.assertIn(
+            "both bulk and sc sides guard before deletion, with runtime "
+            "`--samples` reconciliation", readme)
+        self.assertIn("--runtime-bulk-samples", readme)
+        self.assertIn("--sc-group-names", readme)
+        # Mutation: restoring the old false wording fails the check.
+        restored = readme.replace(
+            "both bulk and sc sides guard before deletion",
+            "bulk `coverage` itself has no collision guard")
+        self.assertIn(old_none, restored)
+
+    def test_bamcoverage_uses_rule_threads_not_max(self):
+        wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
+        params = wf["config"]["bamCoverage_parameters"]
+        self.assertNotIn("-p", params.split())
+        self.assertNotIn("max", params.split())
+        rules = {r["name"]: r for r in wf["rules"]}
+        for name in ("coverage", "coverage_sc"):
+            shell = rules[name]["shell"]
+            self.assertIn("{config.bamCoverage_parameters} -p {threads}", shell, name)
+            self.assertEqual(rules[name]["resources"]["threads"], 4, name)
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("-p {threads}", readme)
+        self.assertIn("tomllib", readme)
+
     def test_sc_samples_config_matches_values_list(self):
         wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
         sc_samples = [v["values"] for v in wf["values"] if v["name"] == "sc_sample"]
@@ -498,7 +742,8 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertEqual(wf["config"]["sc_samples"].split(","), sc_samples[0])
         self.assertEqual(wf["config"]["sc_groups"].split(","), sc_groups[0])
         merge = next(r for r in wf["rules"] if r["name"] == "merge_sc_bams")
-        self.assertEqual(merge.get("input", []), [])
+        self.assertEqual(merge.get("input", []),
+                         ["main.oxoflow", "scripts/export_config.py"])
         self.assertIn("config.sc_samples", merge["shell"])
 
     def test_no_container_directives_and_expected_envs(self):

@@ -263,6 +263,78 @@ def line_starting(text, prefix):
     raise AssertionError("missing line with prefix: " + prefix)
 
 
+def debug_block(text, name):
+    match = re.search(
+        r"^── Rule: " + re.escape(name) + r" ──\s*$(.*?)(?=^── Rule: |\Z)",
+        text, flags=re.M | re.S)
+    if not match:
+        raise AssertionError("debug output missing rule block: " + name)
+    return match.group(1)
+
+
+def strip_bulk_guard(shell):
+    """Return (shell without the collision guard, extracted guard block)."""
+    start = shell.index('bulk_groups=""')
+    end = shell.index("esac\n", start) + len("esac\n")
+    return shell[:start] + shell[end:], shell[start:end]
+
+
+def old_cohort_only_guard(sc_group, bulk="untreated,treated"):
+    return (
+        'bulk_groups="%s"\n'
+        'case ",$bulk_groups," in\n'
+        '  *",%s,"*) echo "ERROR: single-cell group %s collides with a '
+        'bulk group in config.samples_cohort ($bulk_groups); keep sc and '
+        'bulk group names disjoint" >&2; exit 1 ;;\n'
+        'esac\n' % (bulk, sc_group, sc_group)
+    )
+
+
+def old_subtraction_guard(shell, sc_group):
+    """Reconstruct the previous samples_list-minus-pairs_list guard block."""
+    all_match = re.search(r'all_samples="([^"]*)"', shell)
+    pair_match = re.search(r'pair_ids="([^"]*)"', shell)
+    assert all_match and pair_match, "missing rendered fallback guard values"
+    return (
+        'all_samples="%s"\n'
+        'pair_ids="%s"\n'
+        'bulk_groups=""\n'
+        'IFS=\',\' read -r -a _all_names <<< "$all_samples"\n'
+        'for _name in "${_all_names[@]}"; do\n'
+        '  [ -n "$_name" ] || continue\n'
+        '  if [[ ",$pair_ids," == *",$_name,"* ]]; then continue; fi\n'
+        '  bulk_groups="${bulk_groups:+$bulk_groups,}$_name"\n'
+        'done\n'
+        'case ",$bulk_groups," in\n'
+        '  *",%s,"*) echo "ERROR: single-cell group %s collides with a '
+        'bulk group in config.samples_list ($bulk_groups); keep sc and bulk '
+        'group names disjoint" >&2; exit 1 ;;\n'
+        'esac\n'
+        % (all_match.group(1), pair_match.group(1), sc_group, sc_group)
+    )
+
+
+def make_run_dir(base, name, workflow_text=None):
+    """Create a scratch rule cwd; with workflow_text include main.oxoflow and
+    scripts/ so the guard helper runs against the explicit declarations;
+    without it the extracted-shell fallback path is exercised."""
+    run_dir = base / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if workflow_text is not None:
+        (run_dir / "main.oxoflow").write_text(workflow_text)
+        (run_dir / "scripts").symlink_to(ROOT / "scripts")
+    return run_dir
+
+
+def seed_sc_inputs(run_dir, groups, samples=("sc1", "sc2")):
+    for group in groups:
+        for sample in samples:
+            side = (run_dir / "results/genome_tracks/sc_bams" / sample
+                    / (group + ".bam"))
+            side.parent.mkdir(parents=True, exist_ok=True)
+            side.write_text("SINTO_BAM {} {}\n".format(group, sample))
+
+
 class Harness:
     def __init__(self, shells, scratch):
         self.shells = shells
@@ -290,12 +362,13 @@ class Harness:
             return []
         return [json.loads(line) for line in self.log_path.read_text().splitlines() if line]
 
-    def run_shell(self, name, shell=None, expect=0, extra_env=None):
+    def run_shell(self, name, shell=None, expect=0, extra_env=None, cwd=None):
         shell = self.shells[name] if shell is None else shell
         env = dict(self.base_env)
         if extra_env:
             env.update(extra_env)
-        proc = run(["bash", "-c", shell], cwd=self.scratch, env=env)
+        workdir = self.scratch if cwd is None else cwd
+        proc = run(["bash", "-c", shell], cwd=workdir, env=env)
         if expect is not None and proc.returncode != expect:
             raise AssertionError(
                 "rule {} expected exit {}, got {}\nstdout:\n{}\nstderr:\n{}".format(
@@ -351,7 +424,7 @@ def main():
 
     scratch = Path(tempfile.mkdtemp(prefix="genome-tracks-rules-"))
     try:
-        for item in ("scripts", "test", "main.oxoflow"):
+        for item in ("scripts", "test", "main.oxoflow", "envs"):
             (scratch / item).symlink_to(ROOT / item)
         h = Harness(shells, scratch)
         print("== executed rule shells (stub tools, scratch {})".format(scratch))
@@ -420,6 +493,10 @@ def main():
             bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))
             assert bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
             h.check_file("results/genome_tracks/bigWigs/{}.bw.log".format(group))
+            rec = [r for r in h.read_log()
+                   if r["tool"] == "bamCoverage" and r.get("out") == str(bw.relative_to(scratch))][-1]
+            assert "-p" in rec["argv"] and rec["argv"][rec["argv"].index("-p") + 1] == "4", rec
+            assert "max" not in rec["argv"], rec
         stale = scratch / "results/genome_tracks/bigWigs/untreated.bw"
         stale_log = scratch / "results/genome_tracks/bigWigs/untreated.bw.log"
         stale.write_bytes(b"STALE_BW")
@@ -530,6 +607,38 @@ def main():
         assert merged_g1 == b"BAMSTUB\n" + sc1_g1, merged_g1
         assert b"STALE_" not in merged_g1 and b"SINTO_BAM g1 " in merged_g1
 
+        # Bulk/sc collision guard fallback path (extracted shell outside a
+        # workflow tree: no main.oxoflow/scripts): explicit cohort plus
+        # samples_list minus pair_ids still fails before stale-output removal.
+        shipped_all = 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"'
+        fallback_dir = make_run_dir(scratch, "guard_fallback_run")
+        seed_sc_inputs(fallback_dir, ("g1",))
+        guard_bam = fallback_dir / "results/genome_tracks/merged_bams/g1.bam"
+        guard_bai = fallback_dir / "results/genome_tracks/merged_bams/g1.bam.bai"
+        guard_bam.parent.mkdir(parents=True, exist_ok=True)
+        guard_bam.write_bytes(b"BULK_G1_BAM_SENTINEL")
+        guard_bai.write_bytes(b"BULK_G1_BAI_SENTINEL")
+        saved_bam, saved_bai = guard_bam.read_bytes(), guard_bai.read_bytes()
+        colliding = shells["merge_sc_bams_sc_group_g1"].replace(
+            shipped_all,
+            'all_samples="Tmem26,chr1-1000-2000,g1,treated,untreated"', 1)
+        assert colliding != shells["merge_sc_bams_sc_group_g1"]
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=colliding, expect=None,
+                        cwd=fallback_dir)
+        assert p.returncode != 0 and "collides with a bulk group" in p.stderr, p.stderr
+        assert guard_bam.read_bytes() == saved_bam and guard_bai.read_bytes() == saved_bai, (
+            "collision guard must run before stale-output removal")
+        # Mutation self-test: deleting the guard lets the colliding merge run
+        # and overwrite the shared bulk output, so the runtime check is real.
+        no_guard, guard_block = strip_bulk_guard(colliding)
+        assert "collides with a bulk group" in guard_block
+        p_mut = h.run_shell("merge_sc_bams_sc_group_g1", shell=no_guard, expect=None,
+                            cwd=fallback_dir)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert guard_bam.read_bytes() != saved_bam
+        guard_bam.write_bytes(saved_bam)
+        guard_bai.write_bytes(saved_bai)
+
         # Missing declared sample fails closed rather than silently skipping.
         missing = shells["merge_sc_bams_sc_group_g1"].replace(
             'samples="sc1,sc2"', 'samples="sc1,missing"', 1)
@@ -546,7 +655,7 @@ def main():
 
         # Mutation: restoring the old broad sc_bams glob merges stale dirs.
         mut = re.sub(
-            r'samples=.*?samtools merge -@ 4 "\$out" "\$\{bamlist\[@\]\}"',
+            r'(?m)^samples=.*?samtools merge -@ 4 "\$out" "\$\{bamlist\[@\]\}"',
             'samtools merge -@ 4 "$out" results/genome_tracks/sc_bams/*/g1.bam',
             shells["merge_sc_bams_sc_group_g1"], count=1, flags=re.S)
         assert "bamlist" not in mut and "sc_bams/*/g1.bam" in mut
@@ -562,6 +671,37 @@ def main():
             h.run_shell("coverage_sc_sc_group_" + group)
             bw = h.check_file("results/genome_tracks/bigWigs/{}.bw".format(group))
             assert bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+            rec = [r for r in h.read_log()
+                   if r["tool"] == "bamCoverage" and r.get("out") == str(bw.relative_to(scratch))][-1]
+            assert "-p" in rec["argv"] and rec["argv"][rec["argv"].index("-p") + 1] == "4", rec
+            assert "max" not in rec["argv"], rec
+        # collision guard on sc coverage fallback path: fail before removing
+        # a shared bigWig when the workflow file/helper are unavailable.
+        sc_bw = fallback_dir / "results/genome_tracks/bigWigs/g1.bw"
+        sc_log = fallback_dir / "results/genome_tracks/bigWigs/g1.bw.log"
+        sc_bw.parent.mkdir(parents=True, exist_ok=True)
+        sc_bw.write_bytes(b"BULK_G1_BW_SENTINEL")
+        sc_log.write_bytes(b"BULK_G1_LOG_SENTINEL")
+        saved_bw, saved_log = sc_bw.read_bytes(), sc_log.read_bytes()
+        colliding_cov = shells["coverage_sc_sc_group_g1"].replace(
+            shipped_all,
+            'all_samples="Tmem26,chr1-1000-2000,g1,treated,untreated"', 1)
+        assert colliding_cov != shells["coverage_sc_sc_group_g1"]
+        p = h.run_shell("coverage_sc_sc_group_g1", shell=colliding_cov,
+                        expect=None, cwd=fallback_dir)
+        assert p.returncode != 0 and "collides with a bulk group" in p.stderr, p.stderr
+        assert sc_bw.read_bytes() == saved_bw and sc_log.read_bytes() == saved_log, (
+            "coverage_sc collision guard must run before stale-output removal")
+        # Fallback path normal config (no workflow tree): a non-colliding sc
+        # group still passes the guard and executes both sc rules.
+        fallback_ok_dir = make_run_dir(scratch, "guard_fallback_ok")
+        seed_sc_inputs(fallback_ok_dir, ("g1",))
+        h.run_shell("merge_sc_bams_sc_group_g1", cwd=fallback_ok_dir)
+        fb_bam = fallback_ok_dir / "results/genome_tracks/merged_bams/g1.bam"
+        assert fb_bam.is_file() and fb_bam.stat().st_size > 0
+        h.run_shell("coverage_sc_sc_group_g1", cwd=fallback_ok_dir)
+        fb_bw = fallback_ok_dir / "results/genome_tracks/bigWigs/g1.bw"
+        assert fb_bw.is_file() and fb_bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
         # fail-closed on sc coverage as well
         bw = scratch / "results/genome_tracks/bigWigs/g1.bw"
         bw.write_bytes(b"STALE")
@@ -569,6 +709,426 @@ def main():
                         extra_env={"STUB_EMPTY_BIGWIG": "1"})
         assert p.returncode != 0 and not bw.exists()
         h.run_shell("coverage_sc_sc_group_g1")
+
+        # ---- extra [[sample_groups]] entries: engine expands bulk {sample}
+        # rules over EVERY entry, so the guard helper must cover all explicit
+        # [[sample_groups]] declarations, not just cohort.
+        wf_src = (ROOT / "main.oxoflow").read_text()
+        extra_groups = (
+            '\n[[sample_groups]]\nname = "batch"\nsamples = ["b1", "b2"]\n'
+            '[[sample_groups]]\nname = "second"\nsamples = ["c1"]\n'
+        )
+        marker = "\n[[values]]\n"
+        extra_text = (wf_src[:wf_src.index(marker)] + extra_groups
+                      + wf_src[wf_src.index(marker):])
+        extra_text = extra_text.replace(
+            'sc_groups = "g1,g2"', 'sc_groups = "g1,b1,c1"')
+        extra_text = extra_text.replace(
+            'values = ["g1", "g2"]', 'values = ["g1", "b1", "c1"]')
+        extra_wf = scratch / "extra_groups.oxoflow"
+        extra_wf.write_text(extra_text)
+        # The sc guard helper parses cwd/main.oxoflow; point scratch's
+        # main.oxoflow at this explicit workflow for the executed shells.
+        scratch_main = scratch / "main.oxoflow"
+        assert scratch_main.is_symlink()
+        scratch_main.unlink()
+        scratch_main.write_text(extra_text)
+        extra_proc = run([OXO, "debug", str(extra_wf)], cwd=ROOT)
+        extra_debug = extra_proc.stdout + extra_proc.stderr
+        assert extra_proc.returncode == 0, extra_debug[-2000:]
+        extra_shells = parse_debug(extra_debug)
+        for inst in (
+                "merge_bams_batch_b1", "merge_bams_batch_b2",
+                "merge_bams_second_c1", "coverage_batch_b1",
+                "coverage_batch_b2", "coverage_second_c1",
+                "merge_sc_bams_sc_group_b1", "merge_sc_bams_sc_group_c1",
+                "coverage_sc_sc_group_b1", "coverage_sc_sc_group_c1",
+                "merge_sc_bams_sc_group_g1", "coverage_sc_sc_group_g1"):
+            assert inst in extra_shells, "missing extra-group instance: " + inst
+        for rule, out in (
+                ("merge_bams_batch_b1", "merged_bams/b1.bam"),
+                ("merge_sc_bams_sc_group_b1", "merged_bams/b1.bam"),
+                ("merge_bams_second_c1", "merged_bams/c1.bam"),
+                ("merge_sc_bams_sc_group_c1", "merged_bams/c1.bam"),
+                ("coverage_batch_b1", "bigWigs/b1.bw"),
+                ("coverage_sc_sc_group_b1", "bigWigs/b1.bw"),
+                ("coverage_second_c1", "bigWigs/c1.bw"),
+                ("coverage_sc_sc_group_c1", "bigWigs/c1.bw")):
+            block = debug_block(extra_debug, rule)
+            assert 'Outputs: ["results/genome_tracks/%s"]' % out in block, (
+                rule, out)
+        extra_all = ('all_samples="Tmem26,b1,b2,c1,'
+                     'chr1-1000-2000,treated,untreated"')
+        for inst in ("merge_sc_bams_sc_group_g1", "merge_sc_bams_sc_group_b1",
+                     "merge_sc_bams_sc_group_c1", "coverage_sc_sc_group_b1",
+                     "coverage_sc_sc_group_c1"):
+            assert extra_all in extra_shells[inst], inst
+            assert 'pair_ids="Tmem26,chr1-1000-2000"' in extra_shells[inst], inst
+        for group in ("b1", "c1"):
+            for sample in ("sc1", "sc2"):
+                side = (scratch / "results/genome_tracks/sc_bams" / sample
+                        / (group + ".bam"))
+                side.parent.mkdir(parents=True, exist_ok=True)
+                side.write_text("SINTO_BAM {} {}\n".format(group, sample))
+            bam = scratch / ("results/genome_tracks/merged_bams/{}.bam".format(group))
+            bam.parent.mkdir(parents=True, exist_ok=True)
+            bam.write_bytes(("BULK_BAM_SENTINEL_" + group).encode())
+            bw = scratch / ("results/genome_tracks/bigWigs/{}.bw".format(group))
+            bw.parent.mkdir(parents=True, exist_ok=True)
+            bw.write_bytes(("BULK_BW_SENTINEL_" + group).encode())
+            for rule in ("merge_sc_bams_sc_group_" + group,
+                         "coverage_sc_sc_group_" + group):
+                target = bam if rule.startswith("merge_sc") else bw
+                before = target.read_bytes()
+                p = h.run_shell(rule, shell=extra_shells[rule], expect=None)
+                assert p.returncode != 0 and "collides with a bulk group" in p.stderr, (
+                    rule, p.stderr)
+                assert target.read_bytes() == before, (
+                    rule + ": guard must run before stale-output removal")
+        # Mutation 1: removing the guard lets the extra-group sc rule run and
+        # overwrite the shared bulk output sentinel.
+        no_guard, guard_block = strip_bulk_guard(
+            extra_shells["merge_sc_bams_sc_group_b1"])
+        assert "collides with a bulk group" in guard_block
+        bulk_b1_bam = scratch / "results/genome_tracks/merged_bams/b1.bam"
+        bulk_b1_bam.write_bytes(b"BULK_BAM_SENTINEL_b1")
+        p_mut = h.run_shell("merge_sc_bams_sc_group_b1", shell=no_guard, expect=None)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert bulk_b1_bam.read_bytes() != b"BULK_BAM_SENTINEL_b1"
+        assert bulk_b1_bam.read_bytes().startswith(b"BAMSTUB\n")
+        no_guard_cov, _ = strip_bulk_guard(
+            extra_shells["coverage_sc_sc_group_b1"])
+        bulk_b1_bw = scratch / "results/genome_tracks/bigWigs/b1.bw"
+        bulk_b1_bw.write_bytes(b"BULK_BW_SENTINEL_b1")
+        p_mut = h.run_shell("coverage_sc_sc_group_b1", shell=no_guard_cov, expect=None)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert bulk_b1_bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+        # Mutation 2: the old cohort-only guard misses the extra-group
+        # collision (returns 0 and overwrites/deletes the shared output).
+        for inst, target_name, sentinel in (
+                ("merge_sc_bams_sc_group_b1", "merged_bams/b1.bam",
+                 b"BULK_BAM_SENTINEL_b1"),
+                ("coverage_sc_sc_group_b1", "bigWigs/b1.bw",
+                 b"BULK_BW_SENTINEL_b1")):
+            shell = extra_shells[inst]
+            _, block = strip_bulk_guard(shell)
+            old_shell = shell.replace(block, old_cohort_only_guard("b1"), 1)
+            assert old_shell != shell
+            target = scratch / "results/genome_tracks" / target_name
+            target.write_bytes(sentinel)
+            p_old = h.run_shell(inst, shell=old_shell, expect=None)
+            assert p_old.returncode == 0, (
+                inst + " old cohort-only guard unexpectedly failed: " + p_old.stderr)
+            assert target.read_bytes() != sentinel, (
+                inst + ": old cohort-only guard missed the extra-group collision")
+        # Pair IDs in config.samples_list (from [[pairs]]) are plot targets,
+        # not bulk samples: an sc group named after a pair must pass the guard.
+        pair_text = wf_src.replace(
+            'sc_groups = "g1,g2"', 'sc_groups = "Tmem26,g2"')
+        pair_text = pair_text.replace(
+            'values = ["g1", "g2"]', 'values = ["Tmem26", "g2"]')
+        pair_wf = scratch / "pair_group.oxoflow"
+        pair_wf.write_text(pair_text)
+        scratch_main.write_text(pair_text)
+        pair_proc = run([OXO, "debug", str(pair_wf)], cwd=ROOT)
+        assert pair_proc.returncode == 0, (pair_proc.stdout + pair_proc.stderr)[-2000:]
+        pair_debug = pair_proc.stdout + pair_proc.stderr
+        pair_shells = parse_debug(pair_debug)
+        for sample in ("sc1", "sc2"):
+            side = (scratch / "results/genome_tracks/sc_bams" / sample
+                    / "Tmem26.bam")
+            side.parent.mkdir(parents=True, exist_ok=True)
+            side.write_text("SINTO_BAM Tmem26 {}\n".format(sample))
+        h.run_shell("merge_sc_bams_sc_group_Tmem26",
+                    shell=pair_shells["merge_sc_bams_sc_group_Tmem26"])
+        h.check_file("results/genome_tracks/merged_bams/Tmem26.bam")
+        h.run_shell("coverage_sc_sc_group_Tmem26",
+                    shell=pair_shells["coverage_sc_sc_group_Tmem26"])
+        tmem_bw = h.check_file("results/genome_tracks/bigWigs/Tmem26.bw")
+        assert tmem_bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+
+        # Pair ID colliding with a bulk sample (valid engine workflow;
+        # validate/lint rc=0): the guard must fail closed instead of
+        # subtracting the real bulk sample out of samples_list. Test both the
+        # explicit workflow-file helper path and the extracted-shell fallback.
+        overlap_text = wf_src.replace(
+            'pair_id = "chr1-1000-2000"', 'pair_id = "treated"')
+        overlap_text = overlap_text.replace(
+            'experiment = "chr1-1000-2000"', 'experiment = "treated"')
+        overlap_text = overlap_text.replace(
+            'sc_groups = "g1,g2"', 'sc_groups = "g1,treated"')
+        overlap_text = overlap_text.replace(
+            'values = ["g1", "g2"]', 'values = ["g1", "treated"]')
+        overlap_wf = scratch / "pair_overlap.oxoflow"
+        overlap_wf.write_text(overlap_text)
+        val_proc = run([OXO, "validate", str(overlap_wf)], cwd=ROOT)
+        assert val_proc.returncode == 0, (
+            val_proc.stdout + val_proc.stderr)[-1000:]
+        overlap_proc = run([OXO, "debug", str(overlap_wf)], cwd=ROOT)
+        overlap_debug = overlap_proc.stdout + overlap_proc.stderr
+        assert overlap_proc.returncode == 0, overlap_debug[-2000:]
+        overlap_shells = parse_debug(overlap_debug)
+        assert ('all_samples="Tmem26,treated,untreated"'
+                in overlap_shells["merge_sc_bams_sc_group_treated"])
+        assert ('pair_ids="Tmem26,treated"'
+                in overlap_shells["merge_sc_bams_sc_group_treated"])
+        overlap_dir = make_run_dir(
+            scratch, "pair_overlap_run", overlap_text)
+        seed_sc_inputs(overlap_dir, ("treated", "g1"))
+        ov_bam = overlap_dir / "results/genome_tracks/merged_bams/treated.bam"
+        ov_bw = overlap_dir / "results/genome_tracks/bigWigs/treated.bw"
+        ov_bam.parent.mkdir(parents=True, exist_ok=True)
+        ov_bw.parent.mkdir(parents=True, exist_ok=True)
+        ov_bam.write_bytes(b"BULK_TREATED_BAM_SENTINEL")
+        ov_bw.write_bytes(b"BULK_TREATED_BW_SENTINEL")
+        for rule, target, sentinel in (
+                ("merge_sc_bams_sc_group_treated", ov_bam,
+                 b"BULK_TREATED_BAM_SENTINEL"),
+                ("coverage_sc_sc_group_treated", ov_bw,
+                 b"BULK_TREATED_BW_SENTINEL"),
+                ("merge_sc_bams_sc_group_g1",
+                 overlap_dir / "results/genome_tracks/merged_bams/g1.bam",
+                 None)):
+            if sentinel is None:
+                target.write_bytes(b"G1_SENTINEL")
+                sentinel = b"G1_SENTINEL"
+            p = h.run_shell(rule, shell=overlap_shells[rule], expect=None,
+                            cwd=overlap_dir)
+            assert p.returncode != 0 and "pair_id" in p.stderr and (
+                "collides with a bulk sample name" in p.stderr), (rule, p.stderr)
+            assert target.read_bytes() == sentinel, (
+                rule + ": pair/bulk collision guard must run before deletion")
+        # Extracted-shell fallback (no main.oxoflow/scripts) also fails closed
+        # when a pair ID overlaps the explicit cohort bulk samples.
+        isolated_dir = make_run_dir(scratch, "pair_overlap_isolated")
+        seed_sc_inputs(isolated_dir, ("treated",))
+        iso_bam = isolated_dir / "results/genome_tracks/merged_bams/treated.bam"
+        iso_bw = isolated_dir / "results/genome_tracks/bigWigs/treated.bw"
+        iso_bam.parent.mkdir(parents=True, exist_ok=True)
+        iso_bw.parent.mkdir(parents=True, exist_ok=True)
+        iso_bam.write_bytes(b"ISO_BAM_SENTINEL")
+        iso_bw.write_bytes(b"ISO_BW_SENTINEL")
+        for rule, target, sentinel in (
+                ("merge_sc_bams_sc_group_treated", iso_bam,
+                 b"ISO_BAM_SENTINEL"),
+                ("coverage_sc_sc_group_treated", iso_bw,
+                 b"ISO_BW_SENTINEL")):
+            p = h.run_shell(rule, shell=overlap_shells[rule], expect=None,
+                            cwd=isolated_dir)
+            assert p.returncode != 0 and "pair_id" in p.stderr and (
+                "collides with a bulk sample name" in p.stderr), (rule, p.stderr)
+            assert target.read_bytes() == sentinel, rule
+        # Mutations: removing the guard or restoring the previous fragile
+        # samples_list-minus-pairs_list subtraction lets the overlap overwrite
+        # the shared sentinels.
+        no_guard_ov, ov_block = strip_bulk_guard(
+            overlap_shells["merge_sc_bams_sc_group_treated"])
+        assert "collides with a bulk group" in ov_block
+        ov_bam.write_bytes(b"BULK_TREATED_BAM_SENTINEL")
+        p_mut = h.run_shell("merge_sc_bams_sc_group_treated",
+                            shell=no_guard_ov, expect=None, cwd=overlap_dir)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert ov_bam.read_bytes() != b"BULK_TREATED_BAM_SENTINEL"
+        old_ov = overlap_shells["merge_sc_bams_sc_group_treated"].replace(
+            ov_block, old_subtraction_guard(
+                overlap_shells["merge_sc_bams_sc_group_treated"], "treated"), 1)
+        ov_bam.write_bytes(b"BULK_TREATED_BAM_SENTINEL")
+        p_old = h.run_shell("merge_sc_bams_sc_group_treated",
+                            shell=old_ov, expect=None, cwd=overlap_dir)
+        assert p_old.returncode == 0, p_old.stderr
+        assert ov_bam.read_bytes() != b"BULK_TREATED_BAM_SENTINEL"
+        _, cov_block = strip_bulk_guard(
+            overlap_shells["coverage_sc_sc_group_treated"])
+        old_cov = overlap_shells["coverage_sc_sc_group_treated"].replace(
+            cov_block, old_subtraction_guard(
+                overlap_shells["coverage_sc_sc_group_treated"], "treated"), 1)
+        ov_bw.write_bytes(b"BULK_TREATED_BW_SENTINEL")
+        p_old = h.run_shell("coverage_sc_sc_group_treated",
+                            shell=old_cov, expect=None, cwd=overlap_dir)
+        assert p_old.returncode == 0, p_old.stderr
+        assert ov_bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+        # Pair overlap inside an extra [[sample_groups]] entry (multiple
+        # groups/pairs): pair_id b1 == batch sample b1 fails closed for every
+        # sc rule, with no sentinel deletion.
+        multi_text = (wf_src[:wf_src.index(marker)] +
+                      '\n[[sample_groups]]\nname = "batch"\n'
+                      'samples = ["b1", "b2"]\n' +
+                      wf_src[wf_src.index(marker):])
+        multi_text = multi_text.replace(
+            'pair_id = "chr1-1000-2000"', 'pair_id = "b1"')
+        multi_text = multi_text.replace(
+            'experiment = "chr1-1000-2000"', 'experiment = "b1"')
+        multi_text = multi_text.replace(
+            'sc_groups = "g1,g2"', 'sc_groups = "g1,b2"')
+        multi_text = multi_text.replace(
+            'values = ["g1", "g2"]', 'values = ["g1", "b2"]')
+        multi_wf = scratch / "multi_pair_overlap.oxoflow"
+        multi_wf.write_text(multi_text)
+        val_proc = run([OXO, "validate", str(multi_wf)], cwd=ROOT)
+        assert val_proc.returncode == 0, (
+            val_proc.stdout + val_proc.stderr)[-1000:]
+        multi_proc = run([OXO, "debug", str(multi_wf)], cwd=ROOT)
+        multi_debug = multi_proc.stdout + multi_proc.stderr
+        assert multi_proc.returncode == 0, multi_debug[-2000:]
+        multi_shells = parse_debug(multi_debug)
+        for inst in ("merge_bams_batch_b1", "merge_bams_batch_b2",
+                     "coverage_batch_b1", "merge_sc_bams_sc_group_b2",
+                     "coverage_sc_sc_group_b2"):
+            assert inst in multi_shells, inst
+        multi_dir = make_run_dir(scratch, "multi_pair_overlap_run", multi_text)
+        seed_sc_inputs(multi_dir, ("b2",))
+        mbam = multi_dir / "results/genome_tracks/merged_bams/b2.bam"
+        mbw = multi_dir / "results/genome_tracks/bigWigs/b2.bw"
+        mbam.parent.mkdir(parents=True, exist_ok=True)
+        mbw.parent.mkdir(parents=True, exist_ok=True)
+        mbam.write_bytes(b"MULTI_BAM_SENTINEL")
+        mbw.write_bytes(b"MULTI_BW_SENTINEL")
+        for rule, target, sentinel in (
+                ("merge_sc_bams_sc_group_b2", mbam, b"MULTI_BAM_SENTINEL"),
+                ("coverage_sc_sc_group_b2", mbw, b"MULTI_BW_SENTINEL")):
+            p = h.run_shell(rule, shell=multi_shells[rule], expect=None,
+                            cwd=multi_dir)
+            assert p.returncode != 0 and "pair_id" in p.stderr and (
+                "collides with a bulk sample name" in p.stderr), (rule, p.stderr)
+            assert target.read_bytes() == sentinel, rule
+        # Duplicate identifiers creating ambiguity (same bulk sample in two
+        # [[sample_groups]] entries): the helper fails closed before deletion.
+        dup_text = (wf_src[:wf_src.index(marker)] +
+                    '\n[[sample_groups]]\nname = "batch"\n'
+                    'samples = ["treated"]\n' +
+                    wf_src[wf_src.index(marker):])
+        dup_wf = scratch / "duplicate_sample.oxoflow"
+        dup_wf.write_text(dup_text)
+        dup_proc = run([OXO, "debug", str(dup_wf)], cwd=ROOT)
+        dup_debug = dup_proc.stdout + dup_proc.stderr
+        assert dup_proc.returncode == 0, dup_debug[-2000:]
+        dup_shells = parse_debug(dup_debug)
+        dup_dir = make_run_dir(scratch, "duplicate_sample_run", dup_text)
+        seed_sc_inputs(dup_dir, ("g1",))
+        dup_bam = dup_dir / "results/genome_tracks/merged_bams/g1.bam"
+        dup_bam.parent.mkdir(parents=True, exist_ok=True)
+        dup_bam.write_bytes(b"DUP_BAM_SENTINEL")
+        for rule in ("merge_sc_bams_sc_group_g1", "coverage_sc_sc_group_g1"):
+            p = h.run_shell(rule, shell=dup_shells[rule], expect=None,
+                            cwd=dup_dir)
+            assert p.returncode != 0 and "duplicate bulk sample id" in p.stderr, (
+                rule, p.stderr)
+            assert dup_bam.read_bytes() == b"DUP_BAM_SENTINEL", rule
+        # Restore scratch's main.oxoflow symlink for any later checks.
+        scratch_main.unlink()
+        scratch_main.symlink_to(ROOT / "main.oxoflow")
+
+        # ---- runtime --samples overrides: engine-rendered samples_list /
+        # pairs_list are authoritative; runtime bulk additions must be checked
+        # and pair-name ambiguity must fail closed.
+        def with_runtime(shell, samples, pairs):
+            updated = shell.replace(
+                'all_samples="Tmem26,chr1-1000-2000,treated,untreated"',
+                'all_samples="%s"' % samples, 1)
+            updated = updated.replace(
+                'pair_ids="Tmem26,chr1-1000-2000"',
+                'pair_ids="%s"' % pairs, 1)
+            assert updated != shell
+            return updated
+
+        static_pairs = "Tmem26,chr1-1000-2000"
+        for rule in ("merge_sc_bams_sc_group_g1",
+                     "coverage_sc_sc_group_g1"):
+            rt_dir = make_run_dir(scratch, "runtime_g1_run_" + rule, wf_src)
+            seed_sc_inputs(rt_dir, ("g1",))
+            rt_bam = rt_dir / "results/genome_tracks/merged_bams/g1.bam"
+            rt_bw = rt_dir / "results/genome_tracks/bigWigs/g1.bw"
+            rt_bam.parent.mkdir(parents=True, exist_ok=True)
+            rt_bw.parent.mkdir(parents=True, exist_ok=True)
+            rt_bam.write_bytes(b"RT_BAM_SENTINEL")
+            rt_bw.write_bytes(b"RT_BW_SENTINEL")
+            rt_shell = with_runtime(
+                shells[rule], "untreated,treated,g1", static_pairs)
+            p = h.run_shell(rule, shell=rt_shell, expect=None, cwd=rt_dir)
+            assert p.returncode != 0 and "collides with a bulk group" in p.stderr, (
+                rule, p.stderr)
+            assert rt_bam.read_bytes() == b"RT_BAM_SENTINEL", rule
+            assert rt_bw.read_bytes() == b"RT_BW_SENTINEL", rule
+        # Normal non-collision runtime override (+@sheet extra x1): guard
+        # passes and both sc rules execute.
+        rt_ok_dir = make_run_dir(scratch, "runtime_x1_ok", wf_src)
+        seed_sc_inputs(rt_ok_dir, ("g1",))
+        rt_ok = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"],
+            "untreated,treated,x1", static_pairs)
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=rt_ok,
+                    cwd=rt_ok_dir)
+        assert (rt_ok_dir / "results/genome_tracks/merged_bams/g1.bam"
+                ).is_file()
+        rt_ok_cov = with_runtime(
+            shells["coverage_sc_sc_group_g1"],
+            "untreated,treated,x1", static_pairs)
+        h.run_shell("coverage_sc_sc_group_g1", shell=rt_ok_cov,
+                    cwd=rt_ok_dir)
+        rt_ok_bw = rt_ok_dir / "results/genome_tracks/bigWigs/g1.bw"
+        assert rt_ok_bw.is_file() and rt_ok_bw.read_bytes()[:4] == (
+            b"\x26\xfc\x8f\x88")
+        # Runtime filter form (--samples=untreated): pairs_list rendered empty;
+        # the selected runtime bulk sample is authoritative.
+        rt_filter_dir = make_run_dir(scratch, "runtime_filter_ok", wf_src)
+        seed_sc_inputs(rt_filter_dir, ("g1",))
+        rt_filter = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"], "untreated", "")
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=rt_filter,
+                    cwd=rt_filter_dir)
+        # Runtime pair-name overlap (sheet adds bulk sample Tmem26 while
+        # pairs_list also has Tmem26) fails closed before deletion.
+        rt_amb_dir = make_run_dir(scratch, "runtime_pair_amb", wf_src)
+        seed_sc_inputs(rt_amb_dir, ("g1",))
+        amb_bam = rt_amb_dir / "results/genome_tracks/merged_bams/g1.bam"
+        amb_bw = rt_amb_dir / "results/genome_tracks/bigWigs/g1.bw"
+        amb_bam.parent.mkdir(parents=True, exist_ok=True)
+        amb_bw.parent.mkdir(parents=True, exist_ok=True)
+        amb_bam.write_bytes(b"AMB_BAM_SENTINEL")
+        amb_bw.write_bytes(b"AMB_BW_SENTINEL")
+        for rule in ("merge_sc_bams_sc_group_g1",
+                     "coverage_sc_sc_group_g1"):
+            amb_shell = with_runtime(
+                shells[rule], "untreated,treated,Tmem26", static_pairs)
+            p = h.run_shell(rule, shell=amb_shell, expect=None, cwd=rt_amb_dir)
+            assert p.returncode != 0 and "overlap" in p.stderr, (rule, p.stderr)
+            assert amb_bam.read_bytes() == b"AMB_BAM_SENTINEL", rule
+            assert amb_bw.read_bytes() == b"AMB_BW_SENTINEL", rule
+        # Extracted-shell fallback with runtime +@sheet adds g1 with no
+        # workflow files: fallback uses rendered lists and catches g1.
+        rt_fb_dir = make_run_dir(scratch, "runtime_fallback_g1")
+        seed_sc_inputs(rt_fb_dir, ("g1",))
+        fb_sentinel = rt_fb_dir / "results/genome_tracks/merged_bams/g1.bam"
+        fb_sentinel.parent.mkdir(parents=True, exist_ok=True)
+        fb_sentinel.write_bytes(b"FB_RT_SENTINEL")
+        fb_shell = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"],
+            "untreated,treated,g1", static_pairs)
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=fb_shell,
+                        expect=None, cwd=rt_fb_dir)
+        assert p.returncode != 0 and "collides with a bulk group" in p.stderr, (
+            p.stderr)
+        assert fb_sentinel.read_bytes() == b"FB_RT_SENTINEL"
+        # Mutation: old static-only helper call ignores runtime samples_list
+        # and lets the runtime-added g1 collision overwrite the sentinel.
+        rt_mut_dir = make_run_dir(scratch, "runtime_mutation_run", wf_src)
+        seed_sc_inputs(rt_mut_dir, ("g1",))
+        mut_sentinel = rt_mut_dir / "results/genome_tracks/merged_bams/g1.bam"
+        mut_sentinel.parent.mkdir(parents=True, exist_ok=True)
+        mut_sentinel.write_bytes(b"MUT_RT_SENTINEL")
+        old_runtime_shell = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"],
+            "untreated,treated,g1", static_pairs).replace(
+                '--runtime-bulk-samples main.oxoflow "$all_samples" '
+                '"$pair_ids"', "--bulk-samples main.oxoflow", 1)
+        assert ('python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"'
+                not in old_runtime_shell)
+        p_mut = h.run_shell("merge_sc_bams_sc_group_g1",
+                            shell=old_runtime_shell, expect=None,
+                            cwd=rt_mut_dir)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert mut_sentinel.read_bytes() != b"MUT_RT_SENTINEL"
 
         # ---- ucsc hub shell: stale symlink cleanup + numeric trackDb ----
         gdir = scratch / "results/genome_tracks/bigWigs/mm10"
