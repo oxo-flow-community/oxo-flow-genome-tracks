@@ -654,12 +654,27 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertEqual(wf["config"].get("pairs_list"), "",
                          "pairs_list template default missing")
         rules = {r["name"]: r for r in wf["rules"]}
+        for name in ("merge_bams", "coverage"):
+            shell = rules[name]["shell"]
+            self.assertIn("main.oxoflow", rules[name].get("input", []), name)
+            self.assertIn("scripts/export_config.py",
+                          rules[name].get("input", []), name)
+            self.assertIn(
+                "python3 scripts/export_config.py --sc-group-names "
+                "main.oxoflow", shell, name)
+            self.assertIn("collides with a single-cell group", shell, name)
+            self.assertIn('{config.sc_enabled}', shell, name)
+            self.assertLess(shell.index("collides with a single-cell group"),
+                            shell.index('rm -f "$out"'),
+                            name + ": bulk guard must precede stale-output removal")
         for name in ("merge_sc_bams", "coverage_sc"):
             shell = rules[name]["shell"]
             self.assertIn("main.oxoflow", rules[name].get("input", []), name)
+            self.assertIn("scripts/export_config.py",
+                          rules[name].get("input", []), name)
             self.assertIn(
-                "python3 scripts/export_config.py --bulk-samples main.oxoflow",
-                shell, name)
+                'python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"', shell, name)
             self.assertIn(
                 "[ -f main.oxoflow ] && [ -f scripts/export_config.py ]",
                 shell, name)
@@ -670,32 +685,39 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
             self.assertIn("collides with a bulk group", shell, name)
             self.assertIn("pair_id $_p collides with a bulk sample name",
                           shell, name)
+            self.assertIn(
+                "runtime samples_list/pairs_list overlap", shell, name)
             self.assertIn('bulk_groups="${bulk_groups:+$bulk_groups,}$_name"',
                           shell, name)
             self.assertLess(shell.index("collides with a bulk group"),
                             shell.index('rm -f "$out"'),
                             name + ": collision guard must run before stale-output removal")
-            # Mutation: reverting to the old samples_list-minus-pairs-only
-            # guard (no explicit workflow check) is detected.
+            # Mutation: reverting to the old static-only helper (ignoring
+            # runtime samples_list/pairs_list) is detected.
             fragile = shell.replace(
-                "python3 scripts/export_config.py --bulk-samples main.oxoflow",
-                "python3 -c 'print(\"untreated,treated\")'")
+                'python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"',
+                "python3 scripts/export_config.py --bulk-samples main.oxoflow")
             self.assertNotIn(
-                "python3 scripts/export_config.py --bulk-samples main.oxoflow",
-                fragile, name)
+                'python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"', fragile, name)
 
     def test_readme_does_not_claim_bulk_coverage_collision_guard(self):
         readme = (ROOT / "README.md").read_text()
         old_claim = "and bulk/sc collision guard as bulk `coverage`"
+        old_none = "bulk `coverage` itself has no collision guard"
         self.assertNotIn(old_claim, readme)
+        self.assertNotIn(old_none, readme)
         self.assertIn(
-            "plus the fail-closed bulk/sc collision guard "
-            "(bulk `coverage` itself has no collision guard)", readme)
+            "both bulk and sc sides guard before deletion, with runtime "
+            "`--samples` reconciliation", readme)
+        self.assertIn("--runtime-bulk-samples", readme)
+        self.assertIn("--sc-group-names", readme)
         # Mutation: restoring the old false wording fails the check.
         restored = readme.replace(
-            "plus the fail-closed bulk/sc collision guard "
-            "(bulk `coverage` itself has no collision guard)", old_claim)
-        self.assertIn(old_claim, restored)
+            "both bulk and sc sides guard before deletion",
+            "bulk `coverage` itself has no collision guard")
+        self.assertIn(old_none, restored)
 
     def test_bamcoverage_uses_rule_threads_not_max(self):
         wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
@@ -720,7 +742,8 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertEqual(wf["config"]["sc_samples"].split(","), sc_samples[0])
         self.assertEqual(wf["config"]["sc_groups"].split(","), sc_groups[0])
         merge = next(r for r in wf["rules"] if r["name"] == "merge_sc_bams")
-        self.assertEqual(merge.get("input", []), ["main.oxoflow"])
+        self.assertEqual(merge.get("input", []),
+                         ["main.oxoflow", "scripts/export_config.py"])
         self.assertIn("config.sc_samples", merge["shell"])
 
     def test_no_container_directives_and_expected_envs(self):

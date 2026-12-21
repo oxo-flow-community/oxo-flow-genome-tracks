@@ -1018,6 +1018,118 @@ def main():
         scratch_main.unlink()
         scratch_main.symlink_to(ROOT / "main.oxoflow")
 
+        # ---- runtime --samples overrides: engine-rendered samples_list /
+        # pairs_list are authoritative; runtime bulk additions must be checked
+        # and pair-name ambiguity must fail closed.
+        def with_runtime(shell, samples, pairs):
+            updated = shell.replace(
+                'all_samples="Tmem26,chr1-1000-2000,treated,untreated"',
+                'all_samples="%s"' % samples, 1)
+            updated = updated.replace(
+                'pair_ids="Tmem26,chr1-1000-2000"',
+                'pair_ids="%s"' % pairs, 1)
+            assert updated != shell
+            return updated
+
+        static_pairs = "Tmem26,chr1-1000-2000"
+        for rule in ("merge_sc_bams_sc_group_g1",
+                     "coverage_sc_sc_group_g1"):
+            rt_dir = make_run_dir(scratch, "runtime_g1_run_" + rule, wf_src)
+            seed_sc_inputs(rt_dir, ("g1",))
+            rt_bam = rt_dir / "results/genome_tracks/merged_bams/g1.bam"
+            rt_bw = rt_dir / "results/genome_tracks/bigWigs/g1.bw"
+            rt_bam.parent.mkdir(parents=True, exist_ok=True)
+            rt_bw.parent.mkdir(parents=True, exist_ok=True)
+            rt_bam.write_bytes(b"RT_BAM_SENTINEL")
+            rt_bw.write_bytes(b"RT_BW_SENTINEL")
+            rt_shell = with_runtime(
+                shells[rule], "untreated,treated,g1", static_pairs)
+            p = h.run_shell(rule, shell=rt_shell, expect=None, cwd=rt_dir)
+            assert p.returncode != 0 and "collides with a bulk group" in p.stderr, (
+                rule, p.stderr)
+            assert rt_bam.read_bytes() == b"RT_BAM_SENTINEL", rule
+            assert rt_bw.read_bytes() == b"RT_BW_SENTINEL", rule
+        # Normal non-collision runtime override (+@sheet extra x1): guard
+        # passes and both sc rules execute.
+        rt_ok_dir = make_run_dir(scratch, "runtime_x1_ok", wf_src)
+        seed_sc_inputs(rt_ok_dir, ("g1",))
+        rt_ok = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"],
+            "untreated,treated,x1", static_pairs)
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=rt_ok,
+                    cwd=rt_ok_dir)
+        assert (rt_ok_dir / "results/genome_tracks/merged_bams/g1.bam"
+                ).is_file()
+        rt_ok_cov = with_runtime(
+            shells["coverage_sc_sc_group_g1"],
+            "untreated,treated,x1", static_pairs)
+        h.run_shell("coverage_sc_sc_group_g1", shell=rt_ok_cov,
+                    cwd=rt_ok_dir)
+        rt_ok_bw = rt_ok_dir / "results/genome_tracks/bigWigs/g1.bw"
+        assert rt_ok_bw.is_file() and rt_ok_bw.read_bytes()[:4] == (
+            b"\x26\xfc\x8f\x88")
+        # Runtime filter form (--samples=untreated): pairs_list rendered empty;
+        # the selected runtime bulk sample is authoritative.
+        rt_filter_dir = make_run_dir(scratch, "runtime_filter_ok", wf_src)
+        seed_sc_inputs(rt_filter_dir, ("g1",))
+        rt_filter = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"], "untreated", "")
+        h.run_shell("merge_sc_bams_sc_group_g1", shell=rt_filter,
+                    cwd=rt_filter_dir)
+        # Runtime pair-name overlap (sheet adds bulk sample Tmem26 while
+        # pairs_list also has Tmem26) fails closed before deletion.
+        rt_amb_dir = make_run_dir(scratch, "runtime_pair_amb", wf_src)
+        seed_sc_inputs(rt_amb_dir, ("g1",))
+        amb_bam = rt_amb_dir / "results/genome_tracks/merged_bams/g1.bam"
+        amb_bw = rt_amb_dir / "results/genome_tracks/bigWigs/g1.bw"
+        amb_bam.parent.mkdir(parents=True, exist_ok=True)
+        amb_bw.parent.mkdir(parents=True, exist_ok=True)
+        amb_bam.write_bytes(b"AMB_BAM_SENTINEL")
+        amb_bw.write_bytes(b"AMB_BW_SENTINEL")
+        for rule in ("merge_sc_bams_sc_group_g1",
+                     "coverage_sc_sc_group_g1"):
+            amb_shell = with_runtime(
+                shells[rule], "untreated,treated,Tmem26", static_pairs)
+            p = h.run_shell(rule, shell=amb_shell, expect=None, cwd=rt_amb_dir)
+            assert p.returncode != 0 and "overlap" in p.stderr, (rule, p.stderr)
+            assert amb_bam.read_bytes() == b"AMB_BAM_SENTINEL", rule
+            assert amb_bw.read_bytes() == b"AMB_BW_SENTINEL", rule
+        # Extracted-shell fallback with runtime +@sheet adds g1 with no
+        # workflow files: fallback uses rendered lists and catches g1.
+        rt_fb_dir = make_run_dir(scratch, "runtime_fallback_g1")
+        seed_sc_inputs(rt_fb_dir, ("g1",))
+        fb_sentinel = rt_fb_dir / "results/genome_tracks/merged_bams/g1.bam"
+        fb_sentinel.parent.mkdir(parents=True, exist_ok=True)
+        fb_sentinel.write_bytes(b"FB_RT_SENTINEL")
+        fb_shell = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"],
+            "untreated,treated,g1", static_pairs)
+        p = h.run_shell("merge_sc_bams_sc_group_g1", shell=fb_shell,
+                        expect=None, cwd=rt_fb_dir)
+        assert p.returncode != 0 and "collides with a bulk group" in p.stderr, (
+            p.stderr)
+        assert fb_sentinel.read_bytes() == b"FB_RT_SENTINEL"
+        # Mutation: old static-only helper call ignores runtime samples_list
+        # and lets the runtime-added g1 collision overwrite the sentinel.
+        rt_mut_dir = make_run_dir(scratch, "runtime_mutation_run", wf_src)
+        seed_sc_inputs(rt_mut_dir, ("g1",))
+        mut_sentinel = rt_mut_dir / "results/genome_tracks/merged_bams/g1.bam"
+        mut_sentinel.parent.mkdir(parents=True, exist_ok=True)
+        mut_sentinel.write_bytes(b"MUT_RT_SENTINEL")
+        old_runtime_shell = with_runtime(
+            shells["merge_sc_bams_sc_group_g1"],
+            "untreated,treated,g1", static_pairs).replace(
+                '--runtime-bulk-samples main.oxoflow "$all_samples" '
+                '"$pair_ids"', "--bulk-samples main.oxoflow", 1)
+        assert ('python3 scripts/export_config.py --runtime-bulk-samples '
+                'main.oxoflow "$all_samples" "$pair_ids"'
+                not in old_runtime_shell)
+        p_mut = h.run_shell("merge_sc_bams_sc_group_g1",
+                            shell=old_runtime_shell, expect=None,
+                            cwd=rt_mut_dir)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert mut_sentinel.read_bytes() != b"MUT_RT_SENTINEL"
+
         # ---- ucsc hub shell: stale symlink cleanup + numeric trackDb ----
         gdir = scratch / "results/genome_tracks/bigWigs/mm10"
         gdir.mkdir(parents=True)

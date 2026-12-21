@@ -523,6 +523,13 @@ class TestWorkflowBulkSamples(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stdout.strip(),
                                  "b1,treated,untreated")
+                proc = subprocess.run(
+                    [py, str(SCRIPT), "--runtime-bulk-samples", str(ok),
+                     "untreated,treated,b1", "Tmem26"],
+                    capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(),
+                                 "b1,treated,untreated")
             overlap = tmp_path / "overlap.oxoflow"
             overlap.write_text(
                 '[workflow]\nname = "w"\n'
@@ -536,6 +543,106 @@ class TestWorkflowBulkSamples(unittest.TestCase):
             self.assertEqual(proc.stdout, "")
             self.assertIn("pair_id 'treated' collides with a bulk sample name",
                           proc.stderr)
+
+    def test_runtime_reconciliation_authoritative_or_fail_closed(self):
+        text = (
+            '[workflow]\nname = "w"\n'
+            '[[sample_groups]]\nname = "cohort"\n'
+            'samples = ["untreated", "treated"]\n'
+            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n'
+            '[[pairs]]\npair_id = "chr1-1000-2000"\n'
+            'experiment = "chr1-1000-2000"\n')
+        document = tomllib.loads(text)
+        resolve = self.mod.resolve_runtime_bulk_samples
+        pairs = "Tmem26,chr1-1000-2000"
+        # Baseline default and reordered --samples ready union.
+        self.assertEqual(
+            resolve(document, "Tmem26,chr1-1000-2000,treated,untreated",
+                    pairs), ["treated", "untreated"])
+        self.assertEqual(
+            resolve(document, "untreated,treated,chr1-1000-2000,Tmem26",
+                    pairs), ["treated", "untreated"])
+        # Runtime --samples +@sheet / @sheet / filters are authoritative.
+        self.assertEqual(
+            resolve(document, "untreated,treated,g1", pairs),
+            ["g1", "treated", "untreated"])
+        self.assertEqual(
+            resolve(document, "untreated,treated,x1", pairs),
+            ["treated", "untreated", "x1"])
+        self.assertEqual(
+            resolve(document, "untreated,treated,g1", ""),
+            ["g1", "treated", "untreated"])
+        self.assertEqual(resolve(document, "treated", ""), ["treated"])
+        # Runtime pair-name overlap / undeclared pairs / duplicates fail closed.
+        for samples, runtime_pairs, needle in (
+                ("untreated,treated,Tmem26", pairs, "overlap"),
+                ("untreated,treated,g1", "Unknown", "undeclared pair_id"),
+                ("untreated,untreated", pairs, "duplicate identifiers"),
+                ("untreated,,treated", pairs, "malformed runtime")):
+            with self.assertRaises(ValueError, msg=needle) as ctx:
+                resolve(document, samples, runtime_pairs)
+            self.assertIn(needle, str(ctx.exception))
+
+    def test_sc_group_names_for_bulk_guards(self):
+        text = (
+            '[workflow]\nname = "w"\n'
+            '[config]\nsc_groups = "g1,g2"\n'
+            '[[sample_groups]]\nname = "cohort"\n'
+            'samples = ["untreated", "treated"]\n'
+            '[[values]]\nname = "sc_group"\nvalues = ["g1", "g2"]\n')
+        self.assertEqual(
+            self.mod.workflow_sc_group_names(tomllib.loads(text)),
+            ["g1", "g2"])
+        shipped = (ROOT / "main.oxoflow").read_text()
+        self.assertEqual(
+            self.mod.workflow_sc_group_names(tomllib.loads(shipped)),
+            ["g1", "g2"])
+        bad = [
+            (text.replace('values = ["g1", "g2"]', 'values = ["g1", "g1"]'),
+             "duplicate sc_group id 'g1'"),
+            (text.replace('sc_groups = "g1,g2"', 'sc_groups = "g1,,g2"'),
+             "malformed config.sc_groups"),
+            (text.replace('values = ["g1", "g2"]', 'values = ["g1", 2]'),
+             "empty/non-string id"),
+        ]
+        for bad_text, needle in bad:
+            with self.assertRaises(ValueError, msg=needle) as ctx:
+                self.mod.workflow_sc_group_names(tomllib.loads(bad_text))
+            self.assertIn(needle, str(ctx.exception))
+        for py in (PY, "/usr/bin/python3"):
+            if py != PY and not os.path.exists(py):
+                continue
+            proc = subprocess.run(
+                [py, str(SCRIPT), "--sc-group-names",
+                 str(ROOT / "main.oxoflow")],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "g1,g2")
+
+    def test_mutation_runtime_reconciliation_ignored_detected(self):
+        source = SCRIPT.read_text()
+        old = ("    bulk_static, pairs_static = _workflow_sample_sources(document)\n"
+               "    samples = _split_runtime_list(runtime_samples_list, "
+               "\"samples_list\")\n")
+        self.assertEqual(source.count(old), 1)
+        mutant_source = source.replace(
+            old,
+            "    return workflow_bulk_samples(document)  # MUTANT\n"
+            "    samples = _split_runtime_list(runtime_samples_list, "
+            "\"samples_list\")\n", 1)
+        mutant = _load_module_from_source(mutant_source, "runtime_mutant")
+        document = tomllib.loads(
+            '[workflow]\nname = "w"\n'
+            '[[sample_groups]]\nname = "cohort"\n'
+            'samples = ["untreated", "treated"]\n'
+            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n')
+        got = mutant["resolve_runtime_bulk_samples"](
+            document, "untreated,treated,g1", "Tmem26")
+        self.assertEqual(got, ["treated", "untreated"])
+        self.assertNotEqual(
+            got,
+            self.mod.resolve_runtime_bulk_samples(
+                document, "untreated,treated,g1", "Tmem26"))
 
 
 class TestRealPre311Interpreter(unittest.TestCase):
