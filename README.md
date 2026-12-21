@@ -136,48 +136,39 @@ Derived from `main.oxoflow`:
   script-using rules declare `scripts/...` (and the guard rules declare
   `main.oxoflow`) as inputs so external `--workdir` targeted runs
   source-link helper scripts even when invoked inside `$()`; a static guard
-  sweeps the whole workflow for undeclared script references. It parses shell
-  commands and applies fail-closed rules to script positions. Interpreter
-  commands (`python`/`python3`, `bash`/`sh`/`zsh`/`dash`/etc., `Rscript`,
-  `perl`/`ruby`/`node`/`php`/`lua`/`julia`, `awk`/`gawk` `-f`/`--file`,
-  `source`/`.`) use per-interpreter option tables to locate the positional
-  script-file argument: Python `-c`/`-m`; shell clustered `-c` (and `-s`
-  stdin mode); Perl `-e`/`-E`; Ruby `-e`; Node `-e`/`-p`/`--eval`/`--print`;
-  PHP `-r` inline vs `-f`/`--file` script; Rscript `-e`/`--expr` vs
-  `--file`; awk/gawk `-f`/`--file` (attached `-fFILE`, `--file=FILE`, or
-  separate); Lua/Julia `-e`. Option arguments (`-Mmodule`, `-Ipath`,
-  `-Kcode`, `-dkey=val`, Ruby `-E`/`-K`, Python `-W`/`-X`, Node `-r`/`-C`,
-  etc.) are skipped explicitly; arbitrary option letters such as `e` are
-  never mistaken for inline execution. Interpreter script arguments and
-  direct executable script command words must be fully literal paths
-  resolving to declared rule inputs, except that a fully literal tracked
-  scripts-directory assignment (`SDIR=scripts`/`scripts/`/`./scripts`) plus a
-  purely literal concatenation resolves literally (e.g. `SDIR=scripts;
-  python3 "$SDIR/helper.py"`, `"$SDIR/helper".py`, `"${SDIR}helper.py"`); any
-  remaining shell expansion (`$VAR`, `${...}`, `$(...)`, backticks), glob
-  (`*`, `?`, `[]`, POSIX classes), quote-adjacent variable splice,
-  partial/globbed extension, variable-carried prefix + extension
-  (`P=scripts/helper; python3 $P.py`), or unresolved assignment-derived
-  content in that script position is unresolved dynamic with a best-effort
-  preview. Supported shell-wrapper prefixes (including absolute paths,
-  `env`/`env -S` re-splitting, `timeout` signal/kill-after/duration options,
-  `sudo` option maps, `nice`, `nohup`, `stdbuf`, `ionice`, `command`, `exec`,
-  `time`, `builtin`, `xargs`) are unwrapped so the wrapped interpreter or
-  script is checked; shell `bash -c`/`sh -c` and `eval` code is recursively
-  analyzed. An interpreter reading its program from stdin (heredoc,
-  here-string, `<` redirection, or a pipeline) with no script argument and
-  no inline-code option fails closed as unresolved stdin interpreter input;
-  heredoc bodies are skipped as shell commands. Fully literal script paths
-  must be declared inputs; fully literal non-script files under `scripts/`
-  (e.g. `README.md`) are allowed when not used as a script argument.
-  Non-script options, arguments and data paths (e.g. `--outdir $OUT`,
-  `--threads $T`, data globs, `$(date).log`) are not treated as script
-  invocations even when they contain literal or dynamic script-extension
-  names; only interpreter script positions and direct script-like command
-  words are checked (dynamic script-like command words outside `scripts/`,
-  e.g. `$(pwd)/helper.py`, are flagged fail-closed).
-  Extracted shells outside a workflow tree fall back to the
-  rendered `samples_list`/`pairs_list` rules: overlap is accepted only for
+  sweeps the whole workflow for undeclared script references. The core
+  guarantee is not exhaustive static analysis: every shipped rule shell
+  invokes only literal `scripts/...` paths declared as rule inputs, verified by
+  `validate`/`lint`, the static tests, and the real-engine external
+  `--workdir` tests. `test/test_script_linking.py` is a **defensive static
+  heuristic** covering only the explicitly listed/tested classes below; it is
+  **not a complete POSIX shell parser** and does not claim exhaustive shell
+  analysis. Tested classes: positional script arguments for listed
+  interpreters with explicit option handling (Python `-c`/`-m`; shell
+  `-c`/`-s` and clustered flags; Perl `-e`/`-E`/option args; Ruby `-e` and
+  attached `-K`/`-F` plus option args; Node `-e`/`-p`/`--eval`/`--print`;
+  PHP `-r` vs `-f`/`--file`; Rscript `-e`/`--expr` vs `--file`; awk/gawk
+  `-f`/`--file`/`-i`/`--include`; Lua/Julia `-e`), listed wrapper prefixes
+  (`env`/`env -S`, `timeout`, `sudo`, `nice`, `nohup`, `stdbuf`, `ionice`,
+  `command`, `exec`, `/usr/bin/time` with tested `-o`/`-f`,
+  `--output`/`--format`, `builtin`, `xargs`), tested interpreter stdin cases
+  (heredoc, here-string, `<` redirection, pipeline), direct executable script
+  paths, recursive tested shell `-c`/`eval` code, and fully literal tracked
+  `SDIR=scripts` concatenations. In those tested positions literal script
+  paths must be declared inputs (fully literal tracked `SDIR=scripts`
+  concatenations such as `SDIR=scripts; python3 "$SDIR/helper.py"` resolve;
+  tested dynamic/glob/substitution/quote-splice/variable-prefix+extension
+  forms are unresolved dynamic with a best-effort preview), while tested
+  inline-code options, non-script options/arguments/data globs, and literal
+  non-script files under `scripts/` (e.g. `README.md`) are not flagged when
+  not used as script arguments. **Known limitations/out of scope:** this is a
+  heuristic, not a security boundary or exhaustive parser; arbitrary shell
+  functions/aliases, dynamically constructed commands or code, indirect
+  execution through programs/wrappers/interpreters outside the tested list,
+  untested option/redirection/expansion forms, and platform-specific option
+  semantics are not claimed and may be missed -- declare script inputs
+  explicitly rather than relying on the heuristic. Extracted shells outside a
+  workflow tree fall back to the rendered `samples_list`/`pairs_list` rules: overlap is accepted only for
   the canonical sorted baseline union; any other overlap (including all-pair
   runtime sheets) fails closed, runtime overrides without overlap are used
   as the bulk set, and `sc_group` equal to a pair ID fails closed.
@@ -362,31 +353,18 @@ lists:
   entries are declared (the engine-derived value overrides it whenever pairs
   exist; it is also exported verbatim by `config_export`).
 `test/test_scripts.py` and `test/test_script_linking.py` assert static
-disjointness, guard source, and a command-aware fail-closed sweep for shell
-script invocations: exact per-interpreter option tables (Python `-c`/`-m`;
-shell clustered flags/`-c`/`-s`; Perl `-e`/`-E` vs `-M`/`-I`/`-K`/`-d`;
-Ruby `-e` vs `-E`/`-K`/`-I`; Node `-e`/`-p`/`--eval`/`--print` vs
-`-r`/`-C`; PHP `-r` vs `-f`/`--file`; Rscript `-e`/`--expr` vs `--file`;
-awk/gawk `-f`/`--file` including attached `-fFILE`/`--file=FILE`; Lua/Julia
-`-e`), wrapper prefixes (`/usr/bin/env`, `env -S` re-splitting, `timeout`
-`-s`/`-k`/`--signal`/`--kill-after`/duration, `sudo` `--user`/`-u`/`-g`/
-etc., `nice -n`, `nohup`, `stdbuf`, `ionice`, `command`, `exec`, `time`,
-`builtin`, `xargs`), recursive shell `-c`/`eval`, and stdin
-heredoc/here-string/redirection/pipe detection for interpreters without a
-script argument. Interpreter positional script arguments and direct
-executable script paths must be fully literal declared inputs, with fully
-literal tracked scripts-directory concatenations resolving
-(`SDIR=scripts; python3 "$SDIR/helper.py"`, `"$SDIR/helper".py`,
-`"${SDIR}helper.py"`); dynamic `$()`/backtick/`${VAR}` tails, quoted/adjacent
-splices, partial/globbed extensions (`helper.p?`, `helper.[p]y`, `helper.*`,
-`scripts/*`), variable-carried filenames (`H=helper.py; scripts/$H`),
-variable-carried prefixes plus appended extensions (`P=scripts/helper;
-python3 $P.py`), nested/combined forms and transitive script chains are
-unresolved dynamic. Non-script options and data globs (`--outdir $OUT`,
-`--threads $T`, `data/*.bam`, `$(date).log`), fully literal non-script paths
-(`scripts/README.md`), safe inline evaluation (`python3 -c`, `bash -c`,
-`Rscript -e`, `perl -ne`, `node -p`, `php -r`, `awk` inline) and clearly
-non-script expansions outside `scripts/` are ignored;
+disjointness, guard source, and a defensive static script-linking heuristic
+covering only the explicitly tested classes (not a complete POSIX shell
+parser): listed interpreter option handling (including tested Ruby
+`-K`/`-F`, Perl `-M`/`-I`, PHP `-d`/`-f`/`--file`, gawk `-f`/`--file`/
+`-i`/`--include`), listed wrapper prefixes (including `/usr/bin/time`
+`-o`/`-f`), tested stdin heredoc/here-string/redirection/pipe cases,
+recursive tested shell `-c`/`eval` code, transitive script chains, and
+tracked literal `SDIR=scripts` concatenation resolution vs tested dynamic
+suffix/prefix forms; tested inline/non-script/literal cases stay unflagged.
+The core guarantee is literal declared shipped-rule scripts plus
+`validate`/`lint`/dry-run and real-engine `--workdir` tests; shell forms
+outside this tested heuristic matrix are out of scope;
 `test/run_rules.py` renders and executes extra
 `[[sample_groups]]` entries, pair/bulk overlaps, and runtime sample-list
 overrides with mutations; `test/engine_workdir_checks.py` runs the real
@@ -465,29 +443,19 @@ simulated Python-without-`tomllib` run and Python 3.8 syntax guard,
 plain+gzip and malformed BED handling, duplicate-gene/negative-start tests
 and mutations, stale-link cleanup, bulk/sc group-disjointness config guard,
 conda pin audit, pip-lock hash/Requires-Dist closure and mutation checks,
-container-directive sweep; plus `test/test_script_linking.py`: command-aware
-fail-closed sweep requiring interpreter positional script arguments and
-direct executable script command words to be fully literal declared inputs --
-including exact option tables (`perl -Mfeature`, `perl -I/path`,
-`ruby -Ke`, `ruby -Ilib/e`, `php -dmemory_limit=1G`, `php -fFILE`/`--file`,
-`gawk --file=FILE`/`--file`, `bash -e`, `python3 -E`, Node/Rscript/Lua/Julia
-options), wrapper variants (`/usr/bin/env`, `env -S`, `timeout -s/-k`,
-`sudo --user/-u/-g`, `nice -n`, `stdbuf`, `ionice`, `command`, `exec`,
-`xargs`, `nohup`), stdin heredoc/here-string/redirection/pipe fail-closed
-errors, tracked-literal resolution (`SDIR=scripts; python3
-"$SDIR/helper.py"`, `"$SDIR/helper".py`, `"${SDIR}helper.py"`) versus
-dynamic suffixes (`"${SDIR}$(basename helper).py"`), quoted-suffix
-substitutions/backticks (`"scripts/$(basename ucsc_hub)".py`,
-``"scripts/`echo ucsc_hub`".py``, `"scripts/${NAME}".py`), globbed extensions
-(`helper.p?`, `helper.[p]y`, `helper.*`, `scripts/*`), variable-carried
-filenames/prefix+extension (`H=helper.py; scripts/$H`, `P=scripts/helper;
-python3 $P.py`), nested `$(basename ...)`/quoted splices, recursive
-`bash -c`/`sh -c`/`eval` code, and transitive script chains -- while safe
-inline `-c`/`-m`/`-e`/`-p`/`-r` execution, non-script options/data globs
-(`--outdir $OUT`, `--threads $T`, `data/*.bam`, `$(date).log`), literal
-non-script files (`scripts/README.md`) and non-script expansions outside
-`scripts/` are allowed; with regression, false-positive, and mutation tests
-that disable dynamic detection; and `test/test_export_config_toml.py`:
+container-directive sweep; plus `test/test_script_linking.py`: defensive
+static script-linking heuristic and regression/mutation tests for the
+explicitly tested classes only (not a complete POSIX shell parser):
+listed interpreter option handling (incl. Ruby `-K`/`-F`, Perl
+`-M`/`-I`, PHP `-d`/`-f`/`--file`, gawk `-f`/`--file`/`-i`/`--include`),
+listed wrapper prefixes (incl. `/usr/bin/time` `-o`/`-f`), tested stdin
+heredoc/here-string/redirection/pipe cases, tracked literal `SDIR=scripts`
+resolution vs dynamic suffix/prefix forms, nested substitutions/quoted
+splices, recursive tested `bash -c`/`sh -c`/`eval` code and transitive
+chains; safe inline/non-script/literal forms stay unflagged, while shell
+constructs outside this tested matrix are out of scope; core guarantee is
+literal declared shipped-rule scripts plus `validate`/`lint`/dry-run and
+real-engine `--workdir` tests; and `test/test_export_config_toml.py`:
 differential valid/invalid TOML matrices against `tomllib` (including
 lone-CR/CRLF CLI cases), a real pre-3.11 interpreter run when available,
 `workflow_bulk_samples`/`--bulk-samples`, `resolve_runtime_bulk_samples`/

@@ -1051,7 +1051,7 @@ def _parse_ruby_args(args):
                 if ch == "e":
                     inline = True
                     break
-                if ch in ("K", "I", "r", "C", "E", "F"):
+                if ch in ("I", "r", "C", "E"):
                     rest = cluster[pos + 1:]
                     if rest:
                         pos = len(cluster)
@@ -1059,7 +1059,7 @@ def _parse_ruby_args(args):
                     consume_next = True
                     pos = len(cluster)
                     break
-                if ch in ("T", "W", "0", "i", "x"):
+                if ch in ("K", "F", "T", "W", "0", "i", "x"):
                     rest = cluster[pos + 1:]
                     if rest:
                         pos = len(cluster)
@@ -1381,8 +1381,18 @@ def _parse_awk_args(args):
                     inline = True
                     i += 1 if eq else 2
                     continue
-                if name in ("--include", "--load", "--assign",
-                            "--field-separator"):
+                if name == "--include":
+                    if eq:
+                        files.append(raw.split("=", 1)[1])
+                        i += 1
+                        continue
+                    if i + 1 < len(args):
+                        files.append(args[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+                if name in ("--load", "--assign", "--field-separator"):
                     i += 1 if eq else 2
                     continue
                 if name in ("--help", "--version"):
@@ -1395,7 +1405,7 @@ def _parse_awk_args(args):
             while pos < len(cluster):
                 ch = cluster[pos]
                 rest = opt[2 + pos:]
-                if ch in ("f", "E"):
+                if ch in ("f", "E", "i"):
                     if rest:
                         files.append(rest)
                         break
@@ -1409,7 +1419,7 @@ def _parse_awk_args(args):
                         break
                     consume_next = True
                     break
-                if ch in ("v", "F", "i", "l"):
+                if ch in ("v", "F", "l"):
                     if rest:
                         break
                     consume_next = True
@@ -1825,7 +1835,9 @@ def _strip_command_prefixes(command):
             command = command[idx:]
             continue
         if base == "time":
-            idx = _consume_option_prefix(command, 1, set(), set())
+            idx = _consume_option_prefix(
+                command, 1, {"o", "f"},
+                {"--output", "--format", "--signal"})
             command = command[idx:]
             continue
         if base == "builtin":
@@ -2350,6 +2362,8 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "perl -p scripts/${NAME}.pl\n",
                 "Rscript scripts/${NAME}.R\n",
                 "Rscript --vanilla scripts/${NAME}.R\n",
+                "Rscript --file=scripts/${NAME}.R\n",
+                "Rscript --file scripts/${NAME}.R\n",
                 "perl scripts/${NAME}.pl\n",
                 "node scripts/${NAME}.js\n",
                 "awk -f scripts/${NAME}.awk\n",
@@ -2448,6 +2462,8 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "perl -Mopen scripts/helper.pl\n",
                 "perl -I/home/user/lib scripts/helper.pl\n",
                 "perl -dkey=val scripts/helper.pl\n",
+                "ruby -K scripts/helper.rb\n",
+                "ruby -F scripts/helper.rb\n",
                 "ruby -Ke scripts/helper.rb\n",
                 "ruby -Ilib/e scripts/helper.rb\n",
                 "ruby -E UTF-8 scripts/helper.rb\n",
@@ -2460,11 +2476,17 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "gawk --file scripts/helper.awk data.tsv\n",
                 "gawk -fscripts/helper.awk data.tsv\n",
                 "gawk -f scripts/helper.awk data.tsv\n",
+                "gawk --include=scripts/helper.awk '{print}' data\n",
+                "gawk --include scripts/helper.awk '{print}' data\n",
+                "gawk -i scripts/helper.awk '{print}' data\n",
+                "gawk -iscripts/helper.awk '{print}' data\n",
                 "bash -e scripts/helper.sh\n",
                 "python3 -E scripts/helper.py\n",
                 "node -rfoo scripts/helper.js\n",
                 "node -Cfoo scripts/helper.js\n",
                 "Rscript --vanilla scripts/helper.R\n",
+                "Rscript --file=scripts/helper.R\n",
+                "Rscript --file scripts/helper.R\n",
                 "lua -lmod scripts/helper.lua\n",
                 "julia --threads 4 scripts/helper.jl\n",
                 "julia -t4 scripts/helper.jl\n",
@@ -2491,6 +2513,13 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "exec -a x python3 scripts/helper.py\n",
                 "xargs -n1 python3 scripts/helper.py\n",
                 "nohup python3 scripts/helper.py\n",
+                "builtin python3 scripts/helper.py\n",
+                "/usr/bin/time -o /tmp/t python3 scripts/helper.py\n",
+                "/usr/bin/time -f %e python3 scripts/helper.py\n",
+                "/usr/bin/time -o/tmp/t -f%e python3 scripts/helper.py\n",
+                "/usr/bin/time --output=/tmp/t --format=%e "
+                "python3 scripts/helper.py\n",
+                "/usr/bin/time -a -v -p python3 scripts/helper.py\n",
                 "/usr/bin/env timeout -s KILL 60 nice -n 10 "
                 "sudo --user user python3 scripts/helper.py\n",
             )
@@ -2509,6 +2538,8 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "perl -Mopen scripts/${NAME}.pl\n",
                 "perl -I/home/user/lib scripts/${NAME}.pl\n",
                 "perl -dkey=val scripts/${NAME}.pl\n",
+                "ruby -K scripts/${NAME}.rb\n",
+                "ruby -F scripts/${NAME}.rb\n",
                 "ruby -Ke scripts/${NAME}.rb\n",
                 "ruby -Ilib/e scripts/${NAME}.rb\n",
                 "ruby -E UTF-8 scripts/${NAME}.rb\n",
@@ -2520,11 +2551,17 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "python3 -E scripts/${NAME}.py\n",
                 "node -rfoo scripts/${NAME}.js\n",
                 "Rscript --vanilla scripts/${NAME}.R\n",
+                "Rscript --file=scripts/${NAME}.R\n",
+                "Rscript --file scripts/${NAME}.R\n",
                 "lua -lmod scripts/${NAME}.lua\n",
                 "julia --threads 4 scripts/${NAME}.jl\n",
                 "gawk --file=scripts/${NAME}.awk data.tsv\n",
                 "gawk --file scripts/${NAME}.awk data.tsv\n",
                 "gawk -fscripts/${NAME}.awk data.tsv\n",
+                "gawk --include=scripts/${NAME}.awk '{print}' data\n",
+                "gawk --include scripts/${NAME}.awk '{print}' data\n",
+                "gawk -i scripts/${NAME}.awk '{print}' data\n",
+                "gawk -iscripts/${NAME}.awk '{print}' data\n",
                 "/usr/bin/env python3 scripts/${NAME}.py\n",
                 "env -S 'python3 scripts/${NAME}.py'\n",
                 "timeout -s KILL 60 python3 scripts/${NAME}.py\n",
@@ -2539,6 +2576,9 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "exec -a x python3 scripts/${NAME}.py\n",
                 "xargs -n1 python3 scripts/${NAME}.py\n",
                 "nohup python3 scripts/${NAME}.py\n",
+                "builtin python3 scripts/${NAME}.py\n",
+                "/usr/bin/time -o /tmp/t python3 scripts/${NAME}.py\n",
+                "/usr/bin/time -f %e python3 scripts/${NAME}.py\n",
             )
             for snippet in dynamic_snippets:
                 resolved, dynamic = shell_script_refs(snippet, scripts)
@@ -2594,16 +2634,22 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "perl -ne \"print\"\n",
                 "perl -lane \"print\"\n",
                 "perl -Mfeature -e \"print 1\"\n",
+                "perl -E \"print 1\"\n",
                 "ruby -E UTF-8 -e \"puts 1\"\n",
                 "ruby -e \"puts 1\"\n",
                 "ruby -Ke -e \"puts 1\"\n",
                 "node -e \"console.log(1)\"\n",
                 "node -p \"1+1\"\n",
+                "node --eval=\"console.log(1)\"\n",
+                "node --print=\"1+1\"\n",
                 "php -r \"echo 1;\"\n",
+                "Rscript -e \"cat(1)\"\n",
+                "Rscript --expr \"cat(1)\"\n",
                 "php -dmemory_limit=1G -r \"echo 1;\"\n",
                 "gawk -F, -v x=1 '{print}' data\n",
                 "awk -v x=1 '{print}' data\n",
                 "gawk -e '{print}' data\n",
+                "gawk -i inplace '{print}' data\n",
                 "julia -e \"1+1\"\n",
                 "lua -e \"print(1)\"\n",
                 "command -v python3\n",
@@ -2709,6 +2755,11 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "timeout -s KILL 60 python3 scripts/${NAME}.py\n",
                 "sudo --user user python3 scripts/${NAME}.py\n",
                 "nice -n 10 python3 scripts/${NAME}.py\n",
+                "/usr/bin/time -o /tmp/t python3 scripts/${NAME}.py\n",
+                "ruby -K scripts/${NAME}.rb\n",
+                "ruby -F scripts/${NAME}.rb\n",
+                "gawk --include=scripts/${NAME}.awk '{print}' data\n",
+                "gawk -i scripts/${NAME}.awk '{print}' data\n",
                 "bash <<< 'scripts/${NAME}.sh'\n",
                 "echo x | bash\n"):
             _, original_dynamic = shell_script_refs(snippet)
@@ -2738,6 +2789,7 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 "timeout -s KILL 60 python3 scripts/helper.py\n",
                 "sudo --user user python3 scripts/helper.py\n",
                 "nice -n 10 python3 scripts/helper.py\n",
+                "/usr/bin/time -o /tmp/t python3 scripts/helper.py\n",
             )
             for snippet in wrapper_snippets:
                 errors = script_linking_errors(
