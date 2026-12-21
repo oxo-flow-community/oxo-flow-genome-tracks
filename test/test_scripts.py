@@ -375,6 +375,43 @@ class TestExportConfig(unittest.TestCase):
             expected = tomllib.loads((ROOT / "main.oxoflow").read_text())["config"]
             self.assertEqual(json.loads(out.read_text()), expected)
             self.assertEqual(expected["project_name"], "myData")
+            # Fallback path also handles constructs the old reader used to
+            # drop/corrupt and fails closed on invalid TOML.
+            cases = [
+                ("aot", '[[config.items]]\nname = "x"\n',
+                 {"items": [{"name": "x"}]}),
+                ("quoted_header", '["config"]\na = 1\n', {"a": 1}),
+                ("quoted_dotted", '[config."sub.key"]\na = 1\n',
+                 {"sub.key": {"a": 1}}),
+                ("inline", '[config]\na = { x = 1, y = "z" }\n',
+                 {"a": {"x": 1, "y": "z"}}),
+                ("multiline", '[config]\na = """\nhello\nworld"""\n',
+                 {"a": "hello\nworld"}),
+            ]
+            for name, text, want in cases:
+                wf = Path(tmp) / (name + ".oxoflow")
+                wf.write_text(text)
+                case_out = Path(tmp) / (name + ".json")
+                proc = subprocess.run(
+                    [PY, str(SCRIPTS / "export_config.py"),
+                     str(wf), str(case_out)],
+                    capture_output=True, text=True, env=env)
+                self.assertEqual(proc.returncode, 0,
+                                 "{}: {}".format(name, proc.stderr))
+                self.assertEqual(json.loads(case_out.read_text()), want, name)
+            for name, text in (
+                    ("dup", "[config]\na = 1\na = 2\n"),
+                    ("underscore", "[config]\na = 1__0\n")):
+                wf = Path(tmp) / (name + ".oxoflow")
+                wf.write_text(text)
+                case_out = Path(tmp) / (name + ".json")
+                proc = subprocess.run(
+                    [PY, str(SCRIPTS / "export_config.py"),
+                     str(wf), str(case_out)],
+                    capture_output=True, text=True, env=env)
+                self.assertNotEqual(proc.returncode, 0, name)
+                self.assertIn("invalid TOML", proc.stderr, name)
+                self.assertFalse(case_out.exists(), name)
 
     def test_helper_scripts_are_python38_syntax_and_tomllib_guarded(self):
         import ast
@@ -383,21 +420,24 @@ class TestExportConfig(unittest.TestCase):
             ast.parse(src, feature_version=(3, 8))
         src = (SCRIPTS / "export_config.py").read_text()
         tree = ast.parse(src)
-        top_imports = [
-            n for n in tree.body
-            if isinstance(n, (ast.Import, ast.ImportFrom))
-            and any(getattr(a, "name", getattr(n, "module", "")) == "tomllib"
-                    for a in getattr(n, "names", []))]
+
+        def imports_tomllib(node):
+            if isinstance(node, ast.Import):
+                return any(a.name == "tomllib" or a.name.startswith("tomllib.")
+                           for a in node.names)
+            if isinstance(node, ast.ImportFrom):
+                return (node.module == "tomllib"
+                        or (node.module or "").startswith("tomllib."))
+            return False
+
+        top_imports = [n for n in tree.body if imports_tomllib(n)]
         self.assertEqual(top_imports, [],
                          "tomllib must not be imported outside the fallback guard")
         guarded = False
         for node in tree.body:
             if not isinstance(node, ast.Try):
                 continue
-            imports = any(
-                isinstance(x, ast.Import)
-                and any(a.name == "tomllib" for a in x.names)
-                for x in node.body)
+            imports = any(imports_tomllib(x) for x in node.body)
             catches = any(
                 h.type is not None and isinstance(h.type, ast.Name)
                 and h.type.id == "ModuleNotFoundError"
@@ -406,6 +446,10 @@ class TestExportConfig(unittest.TestCase):
                 guarded = True
         self.assertTrue(guarded, "export_config must guard tomllib with "
                                  "try/except ModuleNotFoundError")
+        # Mutation: an unguarded top-level ``from tomllib import loads`` is
+        # detected by the same AST check.
+        bad_tree = ast.parse("from tomllib import loads\n")
+        self.assertTrue(any(imports_tomllib(n) for n in bad_tree.body))
 
 
 def parse_env_spec(path):
@@ -599,14 +643,42 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertFalse(set(bulk) & set(sc_cfg),
                          "bulk/sc group names overlap: {} vs {}".format(bulk, sc_cfg))
         self.assertFalse(set(bulk) & set(sc_values))
+        # Guard-check all bulk samples across EVERY [[sample_groups]] entry
+        # (engine-derived config.samples_list minus [[pairs]] config.pairs_list),
+        # not only config.samples_cohort.
+        self.assertEqual(wf["config"].get("pairs_list"), "",
+                         "pairs_list template default missing")
         rules = {r["name"]: r for r in wf["rules"]}
         for name in ("merge_sc_bams", "coverage_sc"):
             shell = rules[name]["shell"]
-            self.assertIn('bulk_groups="{config.samples_cohort}"', shell, name)
+            self.assertIn('all_samples="{config.samples_list}"', shell, name)
+            self.assertIn('pair_ids="{config.pairs_list}"', shell, name)
+            self.assertIn('*",{sc_group},"*', shell, name)
             self.assertIn("collides with a bulk group", shell, name)
+            self.assertIn('bulk_groups="${bulk_groups:+$bulk_groups,}$_name"',
+                          shell, name)
             self.assertLess(shell.index("collides with a bulk group"),
                             shell.index('rm -f "$out"'),
                             name + ": collision guard must run before stale-output removal")
+            # Mutation: reverting to the cohort-only guard is detected.
+            cohort_only = shell.replace(
+                'all_samples="{config.samples_list}"',
+                'bulk_groups="{config.samples_cohort}"')
+            self.assertNotIn('all_samples="{config.samples_list}"',
+                             cohort_only, name)
+
+    def test_readme_does_not_claim_bulk_coverage_collision_guard(self):
+        readme = (ROOT / "README.md").read_text()
+        old_claim = "and bulk/sc collision guard as bulk `coverage`"
+        self.assertNotIn(old_claim, readme)
+        self.assertIn(
+            "plus the fail-closed bulk/sc collision guard "
+            "(bulk `coverage` itself has no collision guard)", readme)
+        # Mutation: restoring the old false wording fails the check.
+        restored = readme.replace(
+            "plus the fail-closed bulk/sc collision guard "
+            "(bulk `coverage` itself has no collision guard)", old_claim)
+        self.assertIn(old_claim, restored)
 
     def test_bamcoverage_uses_rule_threads_not_max(self):
         wf = tomllib.loads((ROOT / "main.oxoflow").read_text())

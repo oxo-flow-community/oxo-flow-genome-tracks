@@ -61,6 +61,10 @@ track_colors = "untreated=#800080,treated=#00FFFF"
 # variables directly and never config.samples_list. When sc_enabled = false,
 # clear sc_groups as well (e.g. `sc_groups=`) so track consumers do not wait
 # for single-cell bigWigs/BAMs that the disabled sc rules never produce.
+# Empty default for the engine-derived config.pairs_list (populated from
+# [[pairs]] when any are declared): keeps the sc collision-guard template
+# resolvable when a workflow declares no pair targets.
+pairs_list = ""
 
 # Single-cell mode (upstream: any annotation 'group' value ending in .tsv
 # switches that sample to sinto barcode splitting). oxo-flow cannot discover
@@ -516,11 +520,24 @@ shell = """
 set -euo pipefail
 out={output[0]}
 # Fail before touching the shared output paths if an sc group collides with
-# a bulk group: merge_bams/merge_sc_bams share merged_bams/, and a collision
-# would let two rules produce (and delete) the same BAM.
-bulk_groups="{config.samples_cohort}"
+# any bulk group: merge_bams/merge_sc_bams share merged_bams/, and a collision
+# would let two rules produce (and delete) the same BAM. The engine expands
+# bulk sample rules over EVERY [[sample_groups]] entry, not only "cohort";
+# config.samples_list is the engine-derived sorted union of all bulk sample
+# names (any [[sample_groups]]/sample_pattern entries) plus [[pairs]] pair
+# IDs. Subtract config.pairs_list (plot targets, never bulk samples) to get
+# the bulk sample names.
+all_samples="{config.samples_list}"
+pair_ids="{config.pairs_list}"
+bulk_groups=""
+IFS=',' read -r -a _all_names <<< "$all_samples"
+for _name in "${_all_names[@]}"; do
+  [ -n "$_name" ] || continue
+  if [[ ",$pair_ids," == *",$_name,"* ]]; then continue; fi
+  bulk_groups="${bulk_groups:+$bulk_groups,}$_name"
+done
 case ",$bulk_groups," in
-  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_cohort ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_list ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
 esac
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files
@@ -571,10 +588,21 @@ set -euo pipefail
 out={output[0]}
 log="$out.log"
 # Same shared-namespace guard as merge_sc_bams (bigWigs/ is shared with the
-# bulk coverage rule); fail before deleting a bulk bigWig on a name collision.
-bulk_groups="{config.samples_cohort}"
+# bulk coverage rule, which expands over every [[sample_groups]] entry);
+# fail before deleting a bulk bigWig on a name collision. config.samples_list
+# is the engine-derived union of all bulk sample names plus [[pairs]] pair
+# IDs; subtract config.pairs_list to recover the bulk sample names.
+all_samples="{config.samples_list}"
+pair_ids="{config.pairs_list}"
+bulk_groups=""
+IFS=',' read -r -a _all_names <<< "$all_samples"
+for _name in "${_all_names[@]}"; do
+  [ -n "$_name" ] || continue
+  if [[ ",$pair_ids," == *",$_name,"* ]]; then continue; fi
+  bulk_groups="${bulk_groups:+$bulk_groups,}$_name"
+done
 case ",$bulk_groups," in
-  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_cohort ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_list ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
 esac
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files

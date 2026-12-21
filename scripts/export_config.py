@@ -10,11 +10,19 @@ Usage:
 
 Runs on the system python3 (Python 3.8+ syntax, stdlib only). On Python 3.11+
 the stdlib `tomllib` parses the workflow; on older system pythons (for example
-Ubuntu 20.04/22.04's 3.8/3.10) an embedded stdlib-only reader parses the
-[config] table instead, so the helper rule never needs a conda environment.
+Ubuntu 20.04/22.04's 3.8/3.10) an embedded stdlib-only TOML 1.0 reader parses
+the workflow document instead, so the helper rule never needs a conda
+environment. The embedded reader is differential-tested against tomllib: it
+parses the full TOML subset used by workflows (tables, arrays of tables,
+quoted/dotted keys, inline tables, basic/literal/multiline strings with
+escapes, arrays, numbers with strict TOML underscore/leading-zero rules,
+booleans, dates/times) and fails closed with a line/column error on invalid
+or unsupported input instead of silently dropping or corrupting values.
 """
+import datetime
 import json
 import re
+import string
 import sys
 
 try:
@@ -23,256 +31,544 @@ except ModuleNotFoundError:  # Python < 3.11
     tomllib = None
 
 
-def _strip_comment(line):
-    """Drop a TOML # comment outside basic/literal strings."""
-    out = []
-    quote = None
-    escape = False
-    for ch in line:
-        if escape:
-            out.append(ch)
-            escape = False
-            continue
-        if quote == '"' and ch == "\\":
-            out.append(ch)
-            escape = True
-            continue
-        if quote:
-            out.append(ch)
-            if ch == quote:
-                quote = None
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            out.append(ch)
-            continue
-        if ch == "#":
-            break
-        out.append(ch)
-    return "".join(out).strip()
+class TomlDecodeError(ValueError):
+    """Raised when the fallback TOML reader rejects a document."""
 
 
-def _bracket_depth(text):
-    """Net [ ] depth of a TOML value, ignoring brackets inside strings."""
-    depth = 0
-    quote = None
-    escape = False
-    for ch in text:
-        if escape:
-            escape = False
-            continue
-        if quote == '"' and ch == "\\":
-            escape = True
-            continue
-        if quote:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-    return depth
+_WS = " \t"
+_WS_NL = " \t\n"
+_BARE_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "-_")
+_KEY_INITIAL_CHARS = _BARE_KEY_CHARS | frozenset("\"'")
+_HEX_CHARS = frozenset(string.hexdigits)
+_ASCII_CTRL = frozenset(chr(i) for i in range(32)) | frozenset(chr(127))
+_ILLEGAL_BASIC = _ASCII_CTRL - frozenset("\t")
+_ILLEGAL_ML = _ASCII_CTRL - frozenset("\t\n")
+_ILLEGAL_COMMENT = _ILLEGAL_BASIC
+_ESCAPES = {
+    "\\b": "\b",
+    "\\t": "\t",
+    "\\n": "\n",
+    "\\f": "\f",
+    "\\r": "\r",
+    '\\"': '"',
+    "\\\\": "\\",
+}
+
+_TIME_RE_STR = (r"([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])"
+                r"(?:\.([0-9]{1,6})[0-9]*)?")
+_LOCALTIME_RE = re.compile(_TIME_RE_STR)
+_DATETIME_RE = re.compile(
+    r"([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])"
+    r"(?:[Tt ]" + _TIME_RE_STR +
+    r"(?:([Zz])|([+-])([01][0-9]|2[0-3]):([0-5][0-9]))?)?")
+_NUMBER_RE = re.compile(
+    r"""
+0
+(?:
+    x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*
+    |
+    b[01](?:_?[01])*
+    |
+    o[0-7](?:_?[0-7])*
+)
+|
+[+-]?(?:0|[1-9](?:_?[0-9])*)
+(?P<floatpart>
+    (?:\.[0-9](?:_?[0-9])*)?
+    (?:[eE][+-]?[0-9](?:_?[0-9])*)?
+)
+""",
+    re.VERBOSE,
+)
 
 
-def _split_top_level(text):
-    items = []
-    start = 0
-    depth = 0
-    quote = None
-    escape = False
-    for idx, ch in enumerate(text):
-        if escape:
-            escape = False
-            continue
-        if quote == '"' and ch == "\\":
-            escape = True
-            continue
-        if quote:
-            if ch == quote:
-                quote = None
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == "[":
-            depth += 1
-        elif ch == "]":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            items.append(text[start:idx])
-            start = idx + 1
-    if quote or depth != 0:
-        raise ValueError("unbalanced array value")
-    tail = text[start:]
-    if tail.strip():
-        items.append(tail)
-    return [item.strip() for item in items if item.strip()]
+def _err(src, pos, msg):
+    line = src.count("\n", 0, pos) + 1
+    if line == 1:
+        column = pos + 1
+    else:
+        column = pos - src.rindex("\n", 0, pos)
+    return TomlDecodeError(
+        "invalid TOML at line {}, column {}: {}".format(line, column, msg))
 
 
-def _parse_string(text):
-    if text[0] == "'":
-        end = text.find("'", 1)
-        if end == -1 or text[end + 1:].strip():
-            raise ValueError("invalid literal string: {!r}".format(text))
-        return text[1:end]
-    out = []
-    i = 1
-    escapes = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r",
-               '"': '"', "\\": "\\"}
-    while i < len(text):
-        ch = text[i]
-        if ch == '"':
-            if text[i + 1:].strip():
-                raise ValueError("trailing text after string: {!r}".format(text))
-            return "".join(out)
-        if ch == "\\":
-            i += 1
-            if i >= len(text):
-                raise ValueError("unterminated escape: {!r}".format(text))
-            esc = text[i]
-            if esc in escapes:
-                out.append(escapes[esc])
-            elif esc in ("u", "U"):
-                width = 4 if esc == "u" else 8
-                digits = text[i + 1:i + 1 + width]
-                if (len(digits) != width
-                        or not re.fullmatch(r"[0-9A-Fa-f]+", digits)):
-                    raise ValueError("bad unicode escape in {!r}".format(text))
-                out.append(chr(int(digits, 16)))
-                i += width
-            else:
-                raise ValueError("unsupported escape \\{}".format(esc))
+def _fmt_key(key):
+    return ".".join(repr(part) for part in key)
+
+
+def _skip(src, pos, chars):
+    n = len(src)
+    while pos < n and src[pos] in chars:
+        pos += 1
+    return pos
+
+
+def _skip_until(src, pos, expect, error_on, error_on_eof):
+    idx = src.find(expect, pos)
+    if idx == -1:
+        idx = len(src)
+        if error_on_eof:
+            raise _err(src, idx, "expected {!r}".format(expect))
+    for j in range(pos, idx):
+        if src[j] in error_on:
+            raise _err(src, j, "illegal character {!r}".format(src[j]))
+    return idx
+
+
+def _skip_comment(src, pos):
+    if pos < len(src) and src[pos] == "#":
+        return _skip_until(src, pos + 1, "\n", _ILLEGAL_COMMENT, False)
+    return pos
+
+
+def _skip_comments_and_array_ws(src, pos):
+    while True:
+        before = pos
+        pos = _skip(src, pos, _WS_NL)
+        pos = _skip_comment(src, pos)
+        if pos == before:
+            return pos
+
+
+class _Flags:
+    EXPLICIT_NEST = 1
+    FROZEN = 2
+
+    def __init__(self):
+        self._tree = {}
+        self._pending = set()
+
+    def add_pending(self, key, flag):
+        self._pending.add((key, flag))
+
+    def finalize_pending(self):
+        for key, flag in self._pending:
+            self.set(key, flag, recursive=False)
+        self._pending = set()
+
+    def unset_all(self, key):
+        tree = self._tree
+        for part in key[:-1]:
+            if part not in tree:
+                return
+            tree = tree[part]["nested"]
+        tree.pop(key[-1], None)
+
+    def set(self, key, flag, recursive):
+        tree = self._tree
+        for part in key[:-1]:
+            if part not in tree:
+                tree[part] = {"flags": set(), "recursive": set(), "nested": {}}
+            tree = tree[part]["nested"]
+        stem = key[-1]
+        if stem not in tree:
+            tree[stem] = {"flags": set(), "recursive": set(), "nested": {}}
+        node = tree[stem]
+        if recursive:
+            node["recursive"].add(flag)
         else:
-            out.append(ch)
-        i += 1
-    raise ValueError("unterminated string: {!r}".format(text))
+            node["flags"].add(flag)
+
+    def is_(self, key, flag):
+        if not key:
+            return False
+        tree = self._tree
+        for part in key[:-1]:
+            if part not in tree:
+                return False
+            node = tree[part]
+            if flag in node["recursive"]:
+                return True
+            tree = node["nested"]
+        stem = key[-1]
+        if stem not in tree:
+            return False
+        node = tree[stem]
+        return flag in node["flags"] or flag in node["recursive"]
 
 
-def _parse_value(text):
-    text = text.strip()
-    if not text:
-        raise ValueError("empty value")
-    if text.startswith('"""') or text.startswith("'''"):
-        raise ValueError("multiline strings are not supported before Python 3.11")
-    if text[0] in ('"', "'"):
-        return _parse_string(text)
-    if text[0] == "[":
-        if not text.endswith("]"):
-            raise ValueError("unterminated array: {!r}".format(text))
-        return [_parse_value(item) for item in _split_top_level(text[1:-1])]
-    if text == "true":
-        return True
-    if text == "false":
-        return False
-    compact = text.replace("_", "")
-    if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)", compact):
-        return int(compact)
-    if re.fullmatch(r"[+-]?(?:inf|nan)", compact):
-        return float(compact)
-    if re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", compact) \
-            and (any(c in compact for c in ".eE")):
-        return float(compact)
-    raise ValueError("unsupported TOML value: {!r}".format(text))
+def _get_or_create_nest(data, key, access_lists=True):
+    cont = data
+    for part in key:
+        if part not in cont:
+            cont[part] = {}
+        cont = cont[part]
+        if access_lists and isinstance(cont, list):
+            cont = cont[-1]
+        if not isinstance(cont, dict):
+            raise KeyError(part)
+    return cont
 
 
-def _split_key_value(text):
-    quote = None
-    escape = False
-    for idx, ch in enumerate(text):
-        if escape:
-            escape = False
+def _append_nest_to_list(data, key):
+    cont = _get_or_create_nest(data, key[:-1], access_lists=True)
+    last = key[-1]
+    if last in cont:
+        value = cont[last]
+        if not isinstance(value, list):
+            raise KeyError(last)
+        value.append({})
+    else:
+        cont[last] = [{}]
+
+
+def _parse_key(src, pos):
+    pos, part = _parse_key_part(src, pos)
+    key = (part,)
+    pos = _skip(src, pos, _WS)
+    while pos < len(src) and src[pos] == ".":
+        pos += 1
+        pos = _skip(src, pos, _WS)
+        pos, part = _parse_key_part(src, pos)
+        key += (part,)
+        pos = _skip(src, pos, _WS)
+    return pos, key
+
+
+def _parse_key_part(src, pos):
+    char = src[pos:pos + 1]
+    if char and char in _BARE_KEY_CHARS:
+        start = pos
+        pos = _skip(src, pos, _BARE_KEY_CHARS)
+        return pos, src[start:pos]
+    if char == "'":
+        return _parse_literal_string(src, pos)
+    if char == '"':
+        return _parse_one_line_basic_string(src, pos)
+    raise _err(src, pos, "invalid initial character for a key part")
+
+
+def _parse_one_line_basic_string(src, pos):
+    return _parse_basic_string_inner(src, pos + 1, False)
+
+
+def _parse_literal_string(src, pos):
+    pos += 1
+    start = pos
+    pos = _skip_until(src, pos, "'", _ILLEGAL_BASIC, True)
+    return pos + 1, src[start:pos]
+
+
+def _parse_basic_string_inner(src, pos, multiline):
+    error_on = _ILLEGAL_ML if multiline else _ILLEGAL_BASIC
+    pieces = []
+    while True:
+        if pos >= len(src):
+            raise _err(src, pos, "unterminated string")
+        char = src[pos]
+        if char == '"':
+            if not multiline:
+                return pos + 1, "".join(pieces)
+            if src.startswith('"""', pos):
+                return pos + 3, "".join(pieces)
+            pieces.append('"')
+            pos += 1
             continue
-        if quote == '"' and ch == "\\":
-            escape = True
+        if char == "\\":
+            pos, piece = _parse_escape(src, pos, multiline)
+            pieces.append(piece)
             continue
-        if quote:
-            if ch == quote:
-                quote = None
+        if char in error_on:
+            raise _err(src, pos, "illegal character {!r} in string".format(char))
+        pieces.append(char)
+        pos += 1
+
+
+def _parse_escape(src, pos, multiline):
+    escape_id = src[pos:pos + 2]
+    pos += 2
+    if multiline and escape_id in ("\\ ", "\\\t", "\\\n"):
+        if escape_id != "\\\n":
+            pos = _skip(src, pos, _WS)
+            if pos >= len(src):
+                return pos, ""
+            if src[pos] != "\n":
+                raise _err(src, pos, "unescaped '\\' in a string")
+            pos += 1
+        pos = _skip(src, pos, _WS_NL)
+        return pos, ""
+    if escape_id == "\\u":
+        return _parse_hex_char(src, pos, 4)
+    if escape_id == "\\U":
+        return _parse_hex_char(src, pos, 8)
+    if escape_id in _ESCAPES:
+        return pos, _ESCAPES[escape_id]
+    raise _err(src, pos, "unescaped '\\' in a string")
+
+
+def _parse_hex_char(src, pos, width):
+    digits = src[pos:pos + width]
+    if len(digits) != width or not _HEX_CHARS.issuperset(digits):
+        raise _err(src, pos, "invalid hex value")
+    pos += width
+    value = int(digits, 16)
+    if not (0 <= value <= 0xD7FF or 0xE000 <= value <= 0x10FFFF):
+        raise _err(src, pos, "escaped character is not a Unicode scalar value")
+    return pos, chr(value)
+
+
+def _parse_multiline_string(src, pos, literal):
+    pos += 3
+    if src.startswith("\n", pos):
+        pos += 1
+    if literal:
+        start = pos
+        end = _skip_until(src, pos, "'''", _ILLEGAL_ML, True)
+        result = src[start:end]
+        pos = end + 3
+    else:
+        pos, result = _parse_basic_string_inner(src, pos, True)
+    delim = "'" if literal else '"'
+    if not src.startswith(delim, pos):
+        return pos, result
+    pos += 1
+    if not src.startswith(delim, pos):
+        return pos, result + delim
+    pos += 1
+    return pos, result + delim * 2
+
+
+def _parse_array(src, pos):
+    pos += 1
+    values = []
+    pos = _skip_comments_and_array_ws(src, pos)
+    if src.startswith("]", pos):
+        return pos + 1, values
+    while True:
+        pos, value = _parse_value(src, pos)
+        values.append(value)
+        pos = _skip_comments_and_array_ws(src, pos)
+        char = src[pos:pos + 1]
+        if char == "]":
+            return pos + 1, values
+        if char != ",":
+            raise _err(src, pos, "unclosed array")
+        pos += 1
+        pos = _skip_comments_and_array_ws(src, pos)
+        if src.startswith("]", pos):
+            return pos + 1, values
+
+
+def _parse_inline_table(src, pos):
+    pos += 1
+    nested = {}
+    flags = _Flags()
+    pos = _skip(src, pos, _WS)
+    if src.startswith("}", pos):
+        return pos + 1, nested
+    while True:
+        pos, key, value = _parse_key_value_pair(src, pos)
+        key_parent, key_stem = key[:-1], key[-1]
+        if flags.is_(key, _Flags.FROZEN):
+            raise _err(src, pos, "cannot mutate immutable namespace {}".format(
+                _fmt_key(key)))
+        try:
+            nest = _get_or_create_nest(nested, key_parent, access_lists=False)
+        except KeyError:
+            raise _err(src, pos, "cannot overwrite a value")
+        if key_stem in nest:
+            raise _err(src, pos, "duplicate inline table key {!r}".format(key_stem))
+        nest[key_stem] = value
+        pos = _skip(src, pos, _WS)
+        char = src[pos:pos + 1]
+        if char == "}":
+            return pos + 1, nested
+        if char != ",":
+            raise _err(src, pos, "unclosed inline table")
+        if isinstance(value, (dict, list)):
+            flags.set(key, _Flags.FROZEN, recursive=True)
+        pos += 1
+        pos = _skip(src, pos, _WS)
+
+
+def _match_to_datetime(match):
+    year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    hour_str = match.group(4)
+    if hour_str is None:
+        return datetime.date(year, month, day)
+    hour, minute, second = int(hour_str), int(match.group(5)), int(match.group(6))
+    frac = match.group(7)
+    micros = int(frac.ljust(6, "0")) if frac else 0
+    sign = match.group(9)
+    tz = None
+    if sign:
+        delta = datetime.timedelta(hours=int(match.group(10)),
+                                   minutes=int(match.group(11)))
+        if sign == "-":
+            delta = -delta
+        tz = datetime.timezone(delta)
+    elif match.group(8):
+        tz = datetime.timezone.utc
+    return datetime.datetime(year, month, day, hour, minute, second, micros,
+                             tzinfo=tz)
+
+
+def _match_to_localtime(match):
+    frac = match.group(4)
+    micros = int(frac.ljust(6, "0")) if frac else 0
+    return datetime.time(int(match.group(1)), int(match.group(2)),
+                         int(match.group(3)), micros)
+
+
+def _parse_value(src, pos):
+    char = src[pos:pos + 1]
+    if char == '"':
+        if src.startswith('"""', pos):
+            return _parse_multiline_string(src, pos, False)
+        return _parse_one_line_basic_string(src, pos)
+    if char == "'":
+        if src.startswith("'''", pos):
+            return _parse_multiline_string(src, pos, True)
+        return _parse_literal_string(src, pos)
+    if char == "t" and src.startswith("true", pos):
+        return pos + 4, True
+    if char == "f" and src.startswith("false", pos):
+        return pos + 5, False
+    if char == "[":
+        return _parse_array(src, pos)
+    if char == "{":
+        return _parse_inline_table(src, pos)
+    match = _DATETIME_RE.match(src, pos)
+    if match:
+        try:
+            value = _match_to_datetime(match)
+        except ValueError:
+            raise _err(src, pos, "invalid date or datetime")
+        return match.end(), value
+    match = _LOCALTIME_RE.match(src, pos)
+    if match:
+        try:
+            value = _match_to_localtime(match)
+        except ValueError:
+            raise _err(src, pos, "invalid local time")
+        return match.end(), value
+    match = _NUMBER_RE.match(src, pos)
+    if match:
+        text = match.group()
+        if match.group("floatpart"):
+            return match.end(), float(text)
+        return match.end(), int(text, 0)
+    first_three = src[pos:pos + 3]
+    if first_three in ("inf", "nan"):
+        return pos + 3, float(first_three)
+    first_four = src[pos:pos + 4]
+    if first_four in ("+inf", "-inf", "+nan", "-nan"):
+        return pos + 4, float(first_four)
+    raise _err(src, pos, "invalid value")
+
+
+def _parse_key_value_pair(src, pos):
+    pos, key = _parse_key(src, pos)
+    if src[pos:pos + 1] != "=":
+        raise _err(src, pos, "expected '=' after a key in a key/value pair")
+    pos += 1
+    pos = _skip(src, pos, _WS)
+    pos, value = _parse_value(src, pos)
+    return pos, key, value
+
+
+def _key_value_rule(src, pos, data, flags, header):
+    pos, key, value = _parse_key_value_pair(src, pos)
+    parent, stem = key[:-1], key[-1]
+    abs_parent = header + parent
+    for idx in range(1, len(key)):
+        cont_key = header + key[:idx]
+        if flags.is_(cont_key, _Flags.EXPLICIT_NEST):
+            raise _err(src, pos, "cannot redefine namespace {}".format(
+                _fmt_key(cont_key)))
+        flags.add_pending(cont_key, _Flags.EXPLICIT_NEST)
+    if flags.is_(abs_parent, _Flags.FROZEN):
+        raise _err(src, pos, "cannot mutate immutable namespace {}".format(
+            _fmt_key(abs_parent)))
+    try:
+        nest = _get_or_create_nest(data, abs_parent)
+    except KeyError:
+        raise _err(src, pos, "cannot overwrite a value")
+    if stem in nest:
+        raise _err(src, pos, "cannot overwrite a value")
+    if isinstance(value, (dict, list)):
+        flags.set(header + key, _Flags.FROZEN, recursive=True)
+    nest[stem] = value
+    return pos
+
+
+def _create_dict_rule(src, pos, data, flags):
+    pos += 1
+    pos = _skip(src, pos, _WS)
+    pos, key = _parse_key(src, pos)
+    if (flags.is_(key, _Flags.EXPLICIT_NEST)
+            or flags.is_(key, _Flags.FROZEN)):
+        raise _err(src, pos, "cannot declare {} twice".format(_fmt_key(key)))
+    flags.set(key, _Flags.EXPLICIT_NEST, recursive=False)
+    try:
+        _get_or_create_nest(data, key)
+    except KeyError:
+        raise _err(src, pos, "cannot overwrite a value")
+    if not src.startswith("]", pos):
+        raise _err(src, pos, "expected ']' at the end of a table declaration")
+    return pos + 1, key
+
+
+def _create_list_rule(src, pos, data, flags):
+    pos += 2
+    pos = _skip(src, pos, _WS)
+    pos, key = _parse_key(src, pos)
+    if flags.is_(key, _Flags.FROZEN):
+        raise _err(src, pos, "cannot mutate immutable namespace {}".format(
+            _fmt_key(key)))
+    flags.unset_all(key)
+    flags.set(key, _Flags.EXPLICIT_NEST, recursive=False)
+    try:
+        _append_nest_to_list(data, key)
+    except KeyError:
+        raise _err(src, pos, "cannot overwrite a value")
+    if not src.startswith("]]", pos):
+        raise _err(src, pos,
+                   "expected ']]' at the end of an array-of-tables declaration")
+    return pos + 2, key
+
+
+def parse_toml_fallback(text):
+    """Parse a TOML document with stdlib only (Python 3.8+)."""
+    src = text.replace("\r\n", "\n")
+    pos = 0
+    data = {}
+    flags = _Flags()
+    header = ()
+    while True:
+        pos = _skip(src, pos, _WS)
+        if pos >= len(src):
+            break
+        char = src[pos]
+        if char == "\n":
+            pos += 1
             continue
-        if ch in ('"', "'"):
-            quote = ch
-        elif ch == "=":
-            return text[:idx].strip(), text[idx + 1:].strip()
-    raise ValueError("expected key = value: {!r}".format(text))
+        if char in _KEY_INITIAL_CHARS:
+            pos = _key_value_rule(src, pos, data, flags, header)
+            pos = _skip(src, pos, _WS)
+        elif char == "[":
+            flags.finalize_pending()
+            if src.startswith("[[", pos):
+                pos, header = _create_list_rule(src, pos, data, flags)
+            else:
+                pos, header = _create_dict_rule(src, pos, data, flags)
+            pos = _skip(src, pos, _WS)
+        elif char != "#":
+            raise _err(src, pos, "invalid statement")
+        pos = _skip_comment(src, pos)
+        if pos >= len(src):
+            break
+        if src[pos] != "\n":
+            raise _err(
+                src, pos,
+                "expected newline or end of document after a statement")
+        pos += 1
+    return data
 
 
 def parse_config_fallback(text):
-    """Pure-stdlib parser for the workflow [config] table (Python < 3.11)."""
-    config = {}
-    section = None
-    multiline = None
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        lineno = i + 1
-        raw = lines[i]
-        line = _strip_comment(raw)
-        i += 1
-        if multiline is not None:
-            if multiline in raw:
-                multiline = None
-            continue
-        if not line:
-            continue
-        if '"""' in line or "'''" in line:
-            # Other workflow tables (rule shells) contain triple-quoted
-            # strings; skip their bodies so shell lines are never mistaken
-            # for table headers. [config] values are flat keys only.
-            if section == "config" or (section or "").startswith("config."):
-                raise ValueError(
-                    "line {}: multiline strings in [config] need Python 3.11+"
-                    .format(lineno))
-            for delim in ('"""', "'''"):
-                if line.count(delim) % 2 == 1:
-                    multiline = delim
-                    break
-            continue
-        if line.startswith("["):
-            if line.startswith("[["):
-                section = None
-                continue
-            match = re.fullmatch(r"\[\s*([^\[\]]+?)\s*\]", line)
-            if not match:
-                raise ValueError("line {}: malformed table header {!r}".format(
-                    lineno, line))
-            name = match.group(1).strip()
-            if name == "config" or name.startswith("config."):
-                section = name
-            else:
-                section = None
-            continue
-        if section is None:
-            continue
-        key_text, value_text = _split_key_value(line)
-        if key_text.startswith(('"', "'")):
-            key = _parse_string(key_text)
-        elif re.fullmatch(r"[A-Za-z0-9_-]+", key_text):
-            key = key_text
-        else:
-            raise ValueError("line {}: unsupported key {!r}".format(lineno, key_text))
-        if not value_text:
-            raise ValueError("line {}: empty value for {}".format(lineno, key))
-        while _bracket_depth(value_text) > 0 and i < len(lines):
-            value_text += " " + _strip_comment(lines[i])
-            i += 1
-        if _bracket_depth(value_text) != 0:
-            raise ValueError("line {}: unterminated array for {}".format(
-                lineno, key))
-        try:
-            value = _parse_value(value_text)
-        except ValueError as exc:
-            raise ValueError("line {}: {}: {}".format(lineno, key, exc))
-        target = config
-        if section != "config":
-            for part in section.split(".")[1:]:
-                target = target.setdefault(part, {})
-                if not isinstance(target, dict):
-                    raise ValueError("line {}: {} conflicts with a non-table "
-                                     "value".format(lineno, section))
-        target[key] = value
-    return config
+    """Return the [config] table parsed by the embedded stdlib reader."""
+    return parse_toml_fallback(text).get("config", {})
 
 
 def load_config(path):
@@ -287,7 +583,11 @@ def main():
     if len(sys.argv) != 3:
         print("usage: export_config.py WORKFLOW.oxoflow OUT.yaml", file=sys.stderr)
         return 1
-    config = load_config(sys.argv[1])
+    try:
+        config = load_config(sys.argv[1])
+    except (ValueError, OSError) as exc:
+        print("export_config.py: {}".format(exc), file=sys.stderr)
+        return 1
     with open(sys.argv[2], "w") as outfile:
         json.dump(config, outfile)
     return 0

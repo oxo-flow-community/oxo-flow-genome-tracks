@@ -237,7 +237,8 @@ echo "==> debug: sc rules guard against bulk group-name collisions before deleti
 for r in merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
          coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq 'bulk_groups="untreated,treated"' || { echo "$r missing bulk group list"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"' || { echo "$r missing engine samples_list guard source"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'pair_ids="Tmem26,chr1-1000-2000"' || { echo "$r missing engine pairs_list guard subtraction"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'collides with a bulk group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
   guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a bulk group' | cut -d: -f1)
   rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
