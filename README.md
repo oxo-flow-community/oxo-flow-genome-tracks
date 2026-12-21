@@ -136,11 +136,18 @@ Derived from `main.oxoflow`:
   script-using rules declare `scripts/...` (and the guard rules declare
   `main.oxoflow`) as inputs so external `--workdir` targeted runs
   source-link helper scripts even when invoked inside `$()`; a static guard
-  sweeps the whole workflow for undeclared dynamic/variable/transitive script
-  references, including command-substitution/backtick path tails (`$()`,
-  backticks, `$VAR`/`${VAR}`, globs `*`/`?`/`[]`, nested/combined forms) and
-  dynamic script extensions under `scripts/`, while ignoring non-script shell
-  expansions/literals (e.g. log/README/txt paths). Extracted shells outside a workflow tree fall back to the
+  sweeps the whole workflow for undeclared script references. It is
+  fail-closed for any shell token rooted at `scripts/` (or a tracked
+  `VAR=scripts` directory variable): any dynamic/glob (`*`, `?`, `[]`,
+  POSIX classes), command-substitution/backtick interpolation, quote-adjacent
+  concatenation, partial/globbed extension, variable-carried filename, or
+  nested/combined form is unresolved dynamic even without a literal script
+  extension. Fully literal script paths must be declared inputs; fully literal
+  non-script files under `scripts/` (e.g. `README.md`) are allowed. Words
+  outside `scripts/` are flagged only when script-like (dynamic slash paths
+  with a script extension/glob or untracked variable-prefixed script paths),
+  so clearly non-script expansions such as `$(date).log` outside `scripts/`
+  are ignored. Extracted shells outside a workflow tree fall back to the
   rendered `samples_list`/`pairs_list` rules: overlap is accepted only for
   the canonical sorted baseline union; any other overlap (including all-pair
   runtime sheets) fails closed, runtime overrides without overlap are used
@@ -326,10 +333,14 @@ lists:
   entries are declared (the engine-derived value overrides it whenever pairs
   exist; it is also exported verbatim by `config_export`).
 `test/test_scripts.py` and `test/test_script_linking.py` assert static
-disjointness, guard source, and that every shell script reference (including
-`$()`, backtick and variable/directory path tails, globs, dynamic extensions
-and transitive script chains, nested/combined forms, with non-script
-expansions/literals ignored) is declared as a rule input; `test/run_rules.py` renders and executes extra
+disjointness, guard source, and a fail-closed sweep for shell references under
+`scripts/` (quoted/adjacent `$()`/backtick/`${VAR}` path tails, partial and
+globbed extensions such as `helper.p?`/`helper.[p]y`/`helper.*`, `scripts/*`,
+variable-carried filenames like `H=helper.py; scripts/$H`, tracked
+`VAR=scripts` quote-concatenations like `"$SDIR/name".py`, nested/combined
+forms, and transitive script chains; fully literal non-script files under
+`scripts/` and clearly non-script expansions outside `scripts/` are ignored);
+`test/run_rules.py` renders and executes extra
 `[[sample_groups]]` entries, pair/bulk overlaps, and runtime sample-list
 overrides with mutations; `test/engine_workdir_checks.py` runs the real
 engine test workflow with fresh external `--workdir`s and runtime `--samples`
@@ -407,14 +418,18 @@ simulated Python-without-`tomllib` run and Python 3.8 syntax guard,
 plain+gzip and malformed BED handling, duplicate-gene/negative-start tests
 and mutations, stale-link cleanup, bulk/sc group-disjointness config guard,
 conda pin audit, pip-lock hash/Requires-Dist closure and mutation checks,
-container-directive sweep; plus `test/test_script_linking.py`: static sweep
-requiring every shell-referenced script -- including command-substitution and
-backtick script-path tails (`scripts/$(basename helper).py`,
-``scripts/`echo helper`.py``), `$VAR`/`${VAR}`, globs `*`/`?`/`[]`, dynamic
-extensions, nested/combined forms, variable/directory references, and
-transitive script chains -- to be a declared rule input, with false-positive
-tests for non-script expansions/literals and mutation tests that disable
-detection; and `test/test_export_config_toml.py`: differential
+container-directive sweep; plus `test/test_script_linking.py`: fail-closed
+static sweep flagging any dynamic/glob/interpolation/quote-concatenated/
+variable-carried reference rooted at `scripts/` -- including quoted-suffix
+forms (`"scripts/$(basename ucsc_hub)".py`, ``"scripts/`echo ucsc_hub`".py``,
+`"scripts/${NAME}".py`, `"$SDIR/ucsc_hub".py`), extension globs
+(`scripts/helper.p?`, `scripts/helper.[p]y`, `scripts/helper.*`,
+`scripts/*`), variable-carried filenames (`H=helper.py; scripts/$H`),
+`$VAR`/`${VAR}`, nested/combined forms, dynamic extensions, and transitive
+script chains -- as unresolved dynamic regardless of extension, while fully
+literal script paths must be declared, fully literal non-script files under
+`scripts/` and non-script expansions outside `scripts/` are allowed, with
+false-positive tests and mutation tests that disable detection; and `test/test_export_config_toml.py`: differential
 valid/invalid TOML matrices against `tomllib` (including lone-CR/CRLF CLI
 cases), a real pre-3.11 interpreter run when available,
 `workflow_bulk_samples`/`--bulk-samples`, `resolve_runtime_bulk_samples`/

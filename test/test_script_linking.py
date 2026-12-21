@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Static guard: every script referenced by a rule shell (including dynamic
-invocations inside $(), via shell variables, and transitive script chains)
-must be declared as a rule input so the engine source-links it into external
---workdir runs. Also covers shell comments/quoting and mutation sensitivity.
+"""Static guard: every script referenced by a rule shell must be declared as
+a rule input so the engine source-links it into external --workdir runs.
+Fail-closed for any dynamic/glob/interpolation/quote-concatenated or
+variable-carried path rooted at scripts/ (or a tracked VAR=scripts dir), and
+covers shell comments/quoting, transitive script chains, and mutation
+sensitivity.
 """
 import re
 import tempfile
@@ -17,10 +19,6 @@ _SCRIPT_REF_RE = re.compile(
     r"scripts/[A-Za-z0-9_./-]+\.(?:py|sh|R|r|pl|rb|awk)")
 _SCRIPT_EXT_RE = re.compile(r"\.(?:py|sh|R|r|pl|rb|awk)(?![A-Za-z0-9_])")
 _SCRIPT_EXT_END_RE = re.compile(r"\.(?:py|sh|R|r|pl|rb|awk)$")
-_PLAIN_SCRIPT_RE = re.compile(
-    r"(?:\./)?scripts/[A-Za-z0-9_./-]+\.(?:py|sh|R|r|pl|rb|awk)")
-_SCRIPT_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_.-])(?:\./)?scripts/")
-_VAR_PREFIX_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/")
 
 
 def _consume_backtick(text, start):
@@ -134,231 +132,144 @@ def _consume_brace(text, start):
     return len(text)
 
 
-def _consume_bracket_glob(text, start):
-    """Consume a shell glob bracket expression [...] starting at '['."""
-    i = start + 1
-    if i < len(text) and text[i] in "!^":
-        i += 1
-    if i < len(text) and text[i] == "]":
-        i += 1
-    while i < len(text):
-        if text[i] == "\\":
-            i += 2
-            continue
-        if (text[i] == "[" and i + 1 < len(text)
-                and text[i + 1] in ":.="):
-            close = text.find(text[i + 1] + "]", i + 2)
-            if close != -1:
-                i = close + 2
-                continue
-        if text[i] == "]":
-            return i + 1
-        if text[i].isspace():
-            return start + 1
-        i += 1
-    return start + 1
+_NON_SCRIPT_EXT_RE = re.compile(
+    r"\.(?:log|txt|md|tsv|csv|json|ya?ml|bed|bam|bai|bw|pdf|html|xml|"
+    r"dat|out|tmp)$")
+_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+_VAR_PATH_RE = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/")
+_SCRIPT_IN_WORD_RE = re.compile(r"(?:^|[^A-Za-z0-9_.-])(scripts/)")
 
 
-def _consume_var(text, start):
-    i = start + 1
-    if i >= len(text):
-        return i
-    if text[i].isalpha() or text[i] == "_":
-        i += 1
-        while i < len(text) and (text[i].isalnum() or text[i] == "_"):
-            i += 1
-    elif text[i].isdigit():
-        while i < len(text) and text[i].isdigit():
-            i += 1
-    else:
-        i += 1
-    return i
-
-
-def _quote_states(text):
-    """Shell quote context before each character (None, single, double)."""
-    states = [None] * (len(text) + 1)
+def _shell_words(clean):
+    """Split a shell string into words, keeping quotes/expansions intact."""
+    words = []
+    buf = []
     i = 0
-    quote = None
-    while i < len(text):
-        states[i] = quote
-        ch = text[i]
-        if quote is None:
-            if ch == "\\":
-                i += 2
-                continue
-            if ch in ("'", '"'):
-                quote = ch
-                i += 1
-                continue
-            if ch == "`":
-                end = _consume_backtick(text, i)
-                _fill_inner_states(text, states, i + 1, end - 1)
-                i = end
-                continue
-            if ch == "$" and i + 1 < len(text) and text[i + 1] in "({":
-                end = (_consume_command_sub(text, i)
-                       if text[i + 1] == "(" else _consume_brace(text, i))
-                _fill_inner_states(text, states, i + 2, end - 1)
-                i = end
-                continue
+    n = len(clean)
+    while i < n:
+        ch = clean[i]
+        if ch.isspace() or ch in ";&|<>()":
+            if buf:
+                words.append("".join(buf))
+                buf = []
             i += 1
             continue
+        if ch in ("'", '"'):
+            end = _consume_quoted(clean, i, ch)
+            buf.append(clean[i:end])
+            i = end
+            continue
+        if ch == "`":
+            end = _consume_backtick(clean, i)
+            buf.append(clean[i:end])
+            i = end
+            continue
+        if ch == "$" and i + 1 < n and clean[i + 1] == "(":
+            end = _consume_command_sub(clean, i)
+            buf.append(clean[i:end])
+            i = end
+            continue
+        if ch == "$" and i + 1 < n and clean[i + 1] == "{":
+            end = _consume_brace(clean, i)
+            buf.append(clean[i:end])
+            i = end
+            continue
+        if ch == "\\":
+            step = min(n, i + 2)
+            buf.append(clean[i:step])
+            i = step
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        words.append("".join(buf))
+    return words
+
+
+def _mask_substitutions(text, substitutions):
+    """Replace command substitutions/backticks with numbered placeholders,
+    collecting inner command text for recursive scanning and a placeholder ->
+    original-text map for error messages. Single-quoted text is unchanged."""
+    out = []
+    i = 0
+    n = len(text)
+    quote = None
+    placeholders = {}
+
+    def mask(raw, end):
+        ph = "$__DYN{}__".format(len(substitutions))
+        if raw.startswith("$("):
+            inner = text[i + 2:max(i + 2, end - 1)]
+        else:
+            inner = text[i + 1:max(i + 1, end - 1)]
+        substitutions.append(inner)
+        placeholders[ph] = text[i:end]
+        out.append(ph)
+
+    while i < n:
+        ch = text[i]
         if quote == "'":
+            out.append(ch)
             if ch == "'":
                 quote = None
             i += 1
             continue
-        # double quote
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == '"':
-            quote = None
+        if quote == '"':
+            if ch == "\\":
+                step = min(n, i + 2)
+                out.append(text[i:step])
+                i = step
+                continue
+            if ch == '"':
+                quote = None
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "`":
+                end = _consume_backtick(text, i)
+                mask(text[i:end], end)
+                i = end
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                end = _consume_command_sub(text, i)
+                mask(text[i:end], end)
+                i = end
+                continue
+            out.append(ch)
             i += 1
             continue
-        if ch == "$" and i + 1 < len(text) and text[i + 1] in "({":
-            end = (_consume_command_sub(text, i)
-                   if text[i + 1] == "(" else _consume_brace(text, i))
-            _fill_inner_states(text, states, i + 2, end - 1)
-            i = end
+        if ch == "\\":
+            step = min(n, i + 2)
+            out.append(text[i:step])
+            i = step
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
             continue
         if ch == "`":
             end = _consume_backtick(text, i)
-            _fill_inner_states(text, states, i + 1, end - 1)
+            mask(text[i:end], end)
             i = end
             continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            end = _consume_command_sub(text, i)
+            mask(text[i:end], end)
+            i = end
+            continue
+        out.append(ch)
         i += 1
-    states[len(text)] = quote
-    return states
+    return "".join(out), placeholders
+
+def _normalize_word(word):
+    """Remove shell quote characters to expose adjacent literal fragments."""
+    return re.sub(r"[\"']", "", word)
 
 
-def _fill_inner_states(text, states, start, end):
-    if start >= end:
-        return
-    inner = _quote_states(text[start:end])
-    for offset, value in enumerate(inner):
-        if start + offset < len(states):
-            states[start + offset] = value
-
-
-def _consume_dynamic(text, j):
-    """Consume a shell expansion/quote construct at j; return new index."""
-    ch = text[j]
-    nxt = text[j + 1] if j + 1 < len(text) else ""
-    if ch == "\\":
-        return min(len(text), j + 2)
-    if ch == "`":
-        return _consume_backtick(text, j)
-    if ch == "$" and nxt == "(":
-        return _consume_command_sub(text, j)
-    if ch == "$" and nxt == "{":
-        return _consume_brace(text, j)
-    if ch == "$":
-        return _consume_var(text, j)
-    return j + 1
-
-
-def _parse_path_tail(text, start, prefix, states):
-    """Parse a shell path expression from start, including nested expansions."""
-    buf = [prefix]
-    j = start
-    n = len(text)
-    outer = states[start] if start < len(states) else None
-    local = None
-    while j < n:
-        ch = text[j]
-        if outer == "'":
-            if ch == "'" or ch.isspace():
-                break
-            buf.append(ch)
-            j += 1
-            continue
-        if outer == '"':
-            if ch == "\\":
-                step = min(n, j + 2)
-                buf.append(text[j:step])
-                j = step
-                continue
-            if ch == '"' or ch.isspace():
-                break
-            if ch in "$`":
-                end = _consume_dynamic(text, j)
-                buf.append(text[j:end])
-                j = end
-                continue
-            buf.append(ch)
-            j += 1
-            continue
-        if local == "'":
-            if ch.isspace():
-                break
-            buf.append(ch)
-            if ch == "'":
-                local = None
-            j += 1
-            continue
-        if local == '"':
-            if ch == "\\":
-                step = min(n, j + 2)
-                buf.append(text[j:step])
-                j = step
-                continue
-            if ch.isspace():
-                break
-            if ch == '"':
-                buf.append(ch)
-                local = None
-                j += 1
-                continue
-            if ch in "$`":
-                end = _consume_dynamic(text, j)
-                buf.append(text[j:end])
-                j = end
-                continue
-            buf.append(ch)
-            j += 1
-            continue
-        # top level inside path expression
-        if ch in ("'", '"'):
-            local = ch
-            buf.append(ch)
-            j += 1
-            continue
-        if ch in "$`":
-            end = _consume_dynamic(text, j)
-            buf.append(text[j:end])
-            j = end
-            continue
-        if ch == "\\":
-            step = min(n, j + 2)
-            buf.append(text[j:step])
-            j = step
-            continue
-        if ch == "[":
-            end = _consume_bracket_glob(text, j)
-            buf.append(text[j:end])
-            j = end
-            continue
-        if ch in "*?":
-            buf.append(ch)
-            j += 1
-            continue
-        if ch.isalnum() or ch in "_./-":
-            buf.append(ch)
-            j += 1
-            continue
-        break
-    return "".join(buf)
-
-
-def _plain_script_path(expr):
-    unquoted = re.sub(r"[\"']", "", expr)
-    if re.search(r"[\\$`*?\[\]\s]", unquoted):
-        return None
-    if _PLAIN_SCRIPT_RE.fullmatch(unquoted):
-        return unquoted[2:] if unquoted.startswith("./") else unquoted
-    return None
+def _has_dynamic_marker(text):
+    return bool(re.search(r"[\\$`*?\[\]{}]", text))
 
 
 def _is_dynamic_extension(expr):
@@ -372,7 +283,9 @@ def _is_dynamic_extension(expr):
     elif expr.startswith("${", start):
         end = _consume_brace(expr, start)
     elif expr[start] == "$":
-        end = _consume_var(expr, start)
+        end = start + 1
+        while end < len(expr) and (expr[end].isalnum() or expr[end] == "_"):
+            end += 1
     elif expr[start] == "`":
         end = _consume_backtick(expr, start)
     else:
@@ -380,39 +293,108 @@ def _is_dynamic_extension(expr):
     return end == len(expr)
 
 
-def _looks_like_script_path(expr):
-    if _SCRIPT_EXT_END_RE.search(expr):
+def _unknown_var_is_script_like(tail):
+    """Conservative script reference check for an untracked $VAR/ path."""
+    if not tail:
+        return False
+    if _SCRIPT_EXT_END_RE.search(tail) or _is_dynamic_extension(tail):
         return True
-    if _is_dynamic_extension(expr):
-        return True
-    if ("$" in expr or "`" in expr) and _SCRIPT_EXT_RE.search(expr):
+    if _has_dynamic_marker(tail):
+        if _SCRIPT_EXT_RE.search(tail):
+            return True
+        if _NON_SCRIPT_EXT_RE.search(tail):
+            return False
         return True
     return False
 
 
+def _analyze_word(target, var_dirs, literal, dynamic, placeholders=None):
+    def restore(value):
+        if placeholders:
+            for ph, raw in placeholders.items():
+                value = value.replace(ph, raw)
+        return value
+
+    norm = _normalize_word(target)
+    matched_scripts = False
+    for match in _SCRIPT_IN_WORD_RE.finditer(norm):
+        matched_scripts = True
+        start = match.start(1)
+        expr = norm[start:].split(None, 1)[0]
+        prefix = norm[:start]
+        # Only an adjacent (space-free) dynamic word prefix means the path
+        # itself is dynamically rooted (quoted prose before the path is not).
+        if not any(ch.isspace() for ch in prefix) and _has_dynamic_marker(prefix):
+            dynamic.add(restore(norm))
+            continue
+        if re.fullmatch(r"scripts/[A-Za-z0-9_./-]*", expr):
+            if _SCRIPT_REF_RE.fullmatch(expr):
+                literal.add(expr)
+        else:
+            dynamic.add(restore(expr))
+    if matched_scripts:
+        return
+    var_matched = False
+    for match in _VAR_PATH_RE.finditer(norm):
+        var_matched = True
+        var = match.group(1) or match.group(2)
+        tail = norm[match.end():].split(None, 1)[0]
+        expr = match.group(0) + tail
+        if var in var_dirs:
+            if re.fullmatch(r"[A-Za-z0-9_./-]*", tail):
+                if tail:
+                    normalized = var_dirs[var] + "/" + tail
+                    if _SCRIPT_REF_RE.fullmatch(normalized):
+                        literal.add(normalized)
+            else:
+                dynamic.add(restore(expr))
+        elif _unknown_var_is_script_like(tail):
+            dynamic.add(restore(expr))
+    if var_matched:
+        return
+    # Dynamic script-looking path outside scripts/ (e.g. nested $()/backtick
+    # prefixes with a slash); preserve safe cases without a path slash.
+    if ("/" in norm and _SCRIPT_EXT_END_RE.search(norm)
+            and _has_dynamic_marker(norm)):
+        dynamic.add(restore(norm))
+
+
 def _scan_script_paths(clean, var_dirs):
-    """Return (literal_refs, dynamic_refs) including nested path tails."""
+    """Return (literal_refs, dynamic_refs), fail-closed for scripts/ paths.
+
+    Every shell word is analyzed after quote-concatenation normalization;
+    command substitutions and backticks are masked to a dynamic placeholder
+    and their inner commands scanned recursively. Any path rooted at scripts/
+    (or a tracked scripts directory variable) with expansions, globs,
+    interpolation, quote-adjacent fragments, or a variable-carried filename is
+    unresolved dynamic, regardless of extension. Fully literal script paths
+    become refs; fully literal non-script files under scripts/ (e.g.
+    README.md) are ignored. Untracked $VAR/ tails are reported when
+    script-like; non-script paths outside scripts/ stay ignored.
+    """
     literal = set()
     dynamic = set()
-    states = _quote_states(clean)
-    for match in _SCRIPT_PREFIX_RE.finditer(clean):
-        expr = _parse_path_tail(clean, match.end(), match.group(0), states)
-        plain = _plain_script_path(expr)
-        if plain is not None:
-            literal.add(plain)
-        elif _looks_like_script_path(expr):
-            dynamic.add(expr)
-    for match in _VAR_PREFIX_RE.finditer(clean):
-        var = match.group(1)
-        tail = _parse_path_tail(clean, match.end(), "", states)
-        expr = match.group(0) + tail
-        tail_plain = _plain_script_path("scripts/" + tail) if tail else None
-        if var in var_dirs and tail_plain is not None:
-            literal.add(var_dirs[var] + "/" + tail_plain[len("scripts/"):])
-        elif _looks_like_script_path(expr):
-            dynamic.add(expr)
-    return literal, dynamic
 
+    def scan(text):
+        substitutions = []
+        masked, placeholders = _mask_substitutions(text, substitutions)
+        words = _shell_words(masked)
+        for word in words:
+            match = _ASSIGN_RE.match(word)
+            if not match:
+                continue
+            value = _normalize_word(match.group(2)).rstrip("/")
+            if value in ("scripts", "./scripts"):
+                var_dirs[match.group(1)] = "scripts"
+        for word in words:
+            match = _ASSIGN_RE.match(word)
+            target = match.group(2) if match else word
+            _analyze_word(target, var_dirs, literal, dynamic, placeholders)
+        for inner in substitutions:
+            scan(inner)
+
+    scan(clean)
+    return literal, dynamic
 
 def strip_shell_comments(shell):
     """Remove `#` comments outside single/double quotes."""
@@ -520,16 +502,8 @@ def shell_script_refs(shell, scripts_root=SCRIPTS):
             r"(?:^|[;&\s])([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|]+)", clean):
         name = match.group(1)
         value = match.group(2).strip("'\"")
-        if value in ("scripts", "./scripts"):
+        if value.rstrip("/") in ("scripts", "./scripts"):
             var_dirs[name] = "scripts"
-        elif value.startswith("scripts/"):
-            refs.add(value)
-        else:
-            assigned_refs = _SCRIPT_REF_RE.findall(value)
-            if assigned_refs:
-                refs.update(assigned_refs)
-            elif "scripts" in value:
-                dynamic.add(value)
     for match in _SCRIPT_REF_RE.finditer(clean):
         refs.add(match.group(0))
     literal_paths, dynamic_paths = _scan_script_paths(clean, var_dirs)
@@ -671,6 +645,24 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
             "python3 scripts/$(basename helper).py\n",
             "python3 scripts/`echo helper`.py\n",
             "python3 \"scripts/$(basename helper).py\"\n",
+            "python3 \"scripts/$(basename ucsc_hub)\".py\n",
+            "python3 \"scripts/`echo ucsc_hub`\".py\n",
+            "python3 \"scripts/${NAME}\".py\n",
+            "python3 \"scripts/$(basename helper)\"`${EXT}`\n",
+            "python3 scripts/helper.p?\n",
+            "python3 scripts/helper.[p]y\n",
+            "python3 scripts/helper.p[y]\n",
+            "python3 scripts/helper.*\n",
+            "python3 scripts/*\n",
+            "H=helper.py\npython3 scripts/$H\n",
+            "H=helper.py\npython3 \"scripts/$H\"\n",
+            "H=helper.py\npython3 \"scripts/$H\".py\n",
+            "python3 scripts/$(date).log\n",
+            "python3 scripts/*.log\n",
+            "python3 scripts/[ab].txt\n",
+            "python3 scripts/${YEAR}/data.txt\n",
+            "python3 \"$OTHER/helper.p?\"\n",
+            "python3 \"$OTHER/$(basename helper)\"\n",
             "python3 scripts/$(dirname \"$(pwd)\")/helper.py\n",
             "python3 scripts/$(echo $(basename helper)).py\n",
             "python3 scripts/$(echo `basename helper`).py\n",
@@ -684,6 +676,13 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
             "python3 \"${OTHER}/`echo helper`.py\"\n",
             "SDIR=scripts\npython3 \"$SDIR/$(basename helper).py\"\n",
             "SDIR=scripts\npython3 \"$SDIR/`echo helper`.py\"\n",
+            "SDIR=scripts\npython3 \"$SDIR/ucsc_hub\".py\n",
+            "SDIR=scripts\npython3 \"$SDIR/helper.p?\"\n",
+            "SDIR=scripts\npython3 \"$SDIR/*\"\n",
+            "SDIR=scripts\npython3 \"$SDIR/$(basename helper)\"${EXT}\n",
+            "python3 \"scripts/$(basename helper)\".${EXT}\n",
+            "python3 \"scripts/\"$(basename helper)\"\".py\n",
+            "python3 scripts/\"$(basename helper)\"\".py\n",
         )
         for snippet in snippets:
             rules = [dict(r) for r in self.rules]
@@ -691,21 +690,23 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
                 if rule["name"] == "annotate_genes":
                     rule["shell"] = rule["shell"].rstrip() + "\n" + snippet
             errors = self._errors(rules)
-            self.assertTrue(any("unresolved dynamic script" in e for e in errors),
-                            (snippet, errors))
+            self.assertTrue(errors, (snippet, errors))
+            self.assertTrue(any(
+                "unresolved dynamic script" in e
+                or "references undeclared script" in e for e in errors),
+                (snippet, errors))
 
     def test_non_script_expansions_and_literals_not_flagged(self):
         safe_snippets = (
             "# python3 scripts/$(basename helper).py\n",
             "echo \"$(date +%Y).log\"\n",
             "echo \"$(basename helper).py\"\n",
-            "echo scripts/$(date +%Y).log\n",
-            "echo scripts/data.$(date).log\n",
+            "echo \"$OUT/$(date +%Y).log\"\n",
             "echo scripts/README.md\n",
-            "echo scripts/${YEAR}/data.txt\n",
-            "printf '%s\\n' scripts/$(date)\n",
+            "echo 'scripts/README.md'\n",
             "scripts_dir=$(pwd)\n",
             "echo \"$(uname -r).txt\"\n",
+            "echo scripts_dir=/tmp/scripts/data.txt\n",
         )
         for snippet in safe_snippets:
             rules = [dict(r) for r in self.rules]
@@ -720,6 +721,16 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
             'python3 scripts/"export_config.py"\n')
         self.assertIn("scripts/export_config.py", resolved)
         self.assertEqual(dynamic, set())
+        # Quoted/adjacent literal concatenation resolves literally; quoted
+        # dynamic tails with a suffix are flagged instead.
+        resolved, dynamic = shell_script_refs(
+            'SDIR=scripts\npython3 "$SDIR/ucsc_hub".py\n')
+        self.assertIn("scripts/ucsc_hub.py", resolved)
+        self.assertEqual(dynamic, set())
+        resolved, dynamic = shell_script_refs(
+            'python3 "scripts/$(basename ucsc_hub)".py\n')
+        self.assertEqual(resolved, set())
+        self.assertTrue(dynamic)
 
     def test_mutation_dynamic_tail_detection_disabled_detected(self):
         source = Path(__file__).read_text()
@@ -732,10 +743,15 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
         for snippet in (
                 "python3 scripts/$(basename helper).py\n",
                 "python3 scripts/`echo helper`.py\n",
+                "python3 \"scripts/$(basename helper)\".py\n",
                 "python3 scripts/?.py\n",
+                "python3 scripts/helper.p?\n",
+                "python3 scripts/helper.*\n",
                 "python3 scripts/[ab].py\n",
                 "python3 scripts/${HELPER_NAME}.py\n",
-                "SDIR=scripts\npython3 \"$SDIR/$(basename helper).py\"\n"):
+                "H=helper.py\npython3 scripts/$H\n",
+                "SDIR=scripts\npython3 \"$SDIR/$(basename helper).py\"\n",
+                "SDIR=scripts\npython3 \"$SDIR/$(basename ucsc_hub)\"\n"):
             _, original_dynamic = shell_script_refs(snippet)
             self.assertTrue(original_dynamic, snippet)
             _, mutant_dynamic = mutant.shell_script_refs(snippet)
