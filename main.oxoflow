@@ -139,17 +139,67 @@ experiment = "chr1-1000-2000"
 pair_id = "Tmem26"
 experiment = "Tmem26"
 
+# Fail closed across every selected bulk sample before any shared-output rule
+# runs. Validation is a per-bulk-sample dependency of the guarded bulk/sc
+# rules, so runtime --samples sheets/filters that promote a declared pair ID
+# into a bulk sample, or add a bulk sample colliding with an sc group, fail
+# before merge_bams/coverage/merge_sc_bams/coverage_sc create or delete any
+# shared output -- including targeted runs (-t merge_sc_bams) and all-pair
+# sheets whose rendered sample set equals the baseline union.
+[[rules]]
+name = "validate_bulk_samples"
+description = "Fail closed when a selected bulk sample is a pair ID or collides with a single-cell group"
+input = ["main.oxoflow", "scripts/export_config.py"]
+output = ["{config.result_path}/genome_tracks/guard/{sample}.ok"]
+log = "logs/rules/validate_bulk_samples_{sample}.log"
+shell = """
+set -euo pipefail
+out={output[0]}
+pair_ids="{config.pairs_list}"
+case ",$pair_ids," in
+  *",{sample},"*) echo "ERROR: bulk sample {sample} is a configured pair ID; runtime samples_list/pairs_list overlap is ambiguous and cannot distinguish bulk samples from pair IDs; pair IDs cannot produce bulk outputs" >&2; exit 1 ;;
+esac
+sc_enabled="{config.sc_enabled}"
+if [ "$sc_enabled" != "false" ]; then
+  sc_groups="{config.sc_groups}"
+  if [ -f main.oxoflow ] && [ -f scripts/export_config.py ]; then
+    if ! sc_groups=$(python3 scripts/export_config.py --sc-group-names main.oxoflow); then
+      echo "ERROR: cannot validate single-cell group names from main.oxoflow; refusing to run bulk/sc rules" >&2
+      exit 1
+    fi
+  elif [ -f main.oxoflow ] || [ -f scripts/export_config.py ]; then
+    echo "ERROR: main.oxoflow and scripts/export_config.py are both required to validate single-cell group names; refusing to run bulk/sc rules" >&2
+    exit 1
+  fi
+  case ",$sc_groups," in
+    *",{sample},"*) echo "ERROR: bulk sample {sample} collides with a single-cell group in runtime/declared sc groups ($sc_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+  esac
+fi
+mkdir -p "${out%/*}"
+printf 'ok\n' > "$out"
+[ -s "$out" ] || { echo "missing bulk-sample validation marker: $out" >&2; exit 1; }
+"""
+
+[rules.resources]
+threads = 1
+memory = "1000M"
+
 # merge .bam files of the same group according to annotation using samtools
 # https://www.htslib.org/doc/samtools-merge.html
 [[rules]]
 name = "merge_bams"
 description = "Merge BAM files of a group and index the merged BAM (samtools)"
+depends_on = ["validate_bulk_samples"]
 input = ["{config.bam_dir}/{sample}/*.bam", "main.oxoflow", "scripts/export_config.py"]
 output = ["{config.result_path}/genome_tracks/merged_bams/{sample}.bam"]
 log = "logs/rules/merge_bams_{sample}.log"
 shell = """
 set -euo pipefail
 out={output[0]}
+pair_ids="{config.pairs_list}"
+case ",$pair_ids," in
+  *",{sample},"*) echo "ERROR: bulk sample {sample} is a configured pair ID; runtime samples_list/pairs_list overlap is ambiguous and cannot distinguish bulk samples from pair IDs; pair IDs cannot produce bulk outputs" >&2; exit 1 ;;
+esac
 # Fail closed before touching shared outputs if this bulk sample collides
 # with any emitted single-cell group (including groups selected via runtime
 # --samples overrides). Bulk and sc rules share merged_bams/.
@@ -196,6 +246,7 @@ conda = "envs/pygenometracks.yaml"
 [[rules]]
 name = "coverage"
 description = "Generate a bigWig coverage file per group (deepTools bamCoverage)"
+depends_on = ["validate_bulk_samples"]
 input = ["{config.result_path}/genome_tracks/merged_bams/{sample}.bam", "main.oxoflow", "scripts/export_config.py"]
 output = ["{config.result_path}/genome_tracks/bigWigs/{sample}.bw"]
 log = "logs/rules/coverage_{sample}.log"
@@ -203,6 +254,10 @@ shell = """
 set -euo pipefail
 out={output[0]}
 log="$out.log"
+pair_ids="{config.pairs_list}"
+case ",$pair_ids," in
+  *",{sample},"*) echo "ERROR: bulk sample {sample} is a configured pair ID; runtime samples_list/pairs_list overlap is ambiguous and cannot distinguish bulk samples from pair IDs; pair IDs cannot produce bulk outputs" >&2; exit 1 ;;
+esac
 # Fail closed before touching shared outputs if this bulk sample collides
 # with any emitted single-cell group (including groups selected via runtime
 # --samples overrides). Bulk and sc rules share bigWigs/.
@@ -563,10 +618,14 @@ input = ["main.oxoflow", "scripts/export_config.py"]
 output = ["{config.result_path}/genome_tracks/merged_bams/{sc_group}.bam"]
 log = "logs/rules/merge_sc_bams_{sc_group}.log"
 when = "config.sc_enabled"
-depends_on = ["split_sc_bam"]
+depends_on = ["split_sc_bam", "validate_bulk_samples"]
 shell = """
 set -euo pipefail
 out={output[0]}
+pair_ids="{config.pairs_list}"
+case ",$pair_ids," in
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} is a configured pair ID; pair IDs are plot targets and cannot be single-cell groups" >&2; exit 1 ;;
+esac
 # Fail before touching shared output paths if an sc group collides with any
 # bulk group: merge_bams/merge_sc_bams share merged_bams/, and a collision
 # would let two rules produce (and delete) the same BAM. The engine expands
@@ -580,7 +639,6 @@ out={output[0]}
 # runtime pair IDs all fail closed. Extracted-shell fallback (no workflow
 # files) mirrors this using the rendered samples_list/pairs_list.
 all_samples="{config.samples_list}"
-pair_ids="{config.pairs_list}"
 bulk_groups=""
 if [ -f main.oxoflow ] && [ -f scripts/export_config.py ]; then
   if ! bulk_groups=$(python3 scripts/export_config.py --runtime-bulk-samples main.oxoflow "$all_samples" "$pair_ids"); then
@@ -604,19 +662,46 @@ else
       fi
     done
   done
-  _pairs_all_present=0
-  if [ "${#_pair_names[@]}" -gt 0 ]; then
-    _pairs_all_present=1
+  _overlap=0
+  for _name in "${_all_names[@]}"; do
+    [ -n "$_name" ] || continue
+    _is_pair=0
     for _p in "${_pair_names[@]}"; do
       [ -n "$_p" ] || continue
-      _found=0
-      for _name in "${_all_names[@]}"; do
-        if [[ "$_p" == "$_name" ]]; then _found=1; break; fi
-      done
-      if [ "$_found" -ne 1 ]; then _pairs_all_present=0; break; fi
+      if [[ "$_p" == "$_name" ]]; then _is_pair=1; break; fi
     done
-  fi
-  if [ "$_pairs_all_present" -eq 1 ]; then
+    if [ "$_is_pair" -eq 1 ]; then
+      _overlap=1
+      continue
+    fi
+    if [[ "$_name" == "{sc_group}" ]]; then
+      echo "ERROR: single-cell group {sc_group} collides with a bulk group in runtime/declared bulk samples ($all_samples); keep sc and bulk group names disjoint" >&2
+      exit 1
+    fi
+  done
+  if [ "$_overlap" -eq 1 ]; then
+    _sorted_union=$( { for _c in "${_cohort_names[@]}"; do
+        [ -n "$_c" ] || continue
+        printf '%s\n' "$_c"
+      done
+      for _p in "${_pair_names[@]}"; do
+        [ -n "$_p" ] || continue
+        printf '%s\n' "$_p"
+      done; } | LC_ALL=C sort | paste -sd, - )
+    _original=$(IFS=,; printf '%s' "${_all_names[*]}")
+    if [ "$_original" != "$_sorted_union" ]; then
+      _overlap_names=""
+      for _name in "${_all_names[@]}"; do
+        for _p in "${_pair_names[@]}"; do
+          if [[ "$_p" == "$_name" ]]; then
+            _overlap_names="${_overlap_names:+$_overlap_names,}$_name"
+            break
+          fi
+        done
+      done
+      echo "ERROR: runtime samples_list/pairs_list overlap at $_overlap_names; cannot distinguish bulk samples from pair IDs" >&2
+      exit 1
+    fi
     for _name in "${_all_names[@]}"; do
       [ -n "$_name" ] || continue
       _is_pair=0
@@ -630,16 +715,6 @@ else
       fi
     done
   else
-    for _name in "${_all_names[@]}"; do
-      [ -n "$_name" ] || continue
-      for _p in "${_pair_names[@]}"; do
-        [ -n "$_p" ] || continue
-        if [[ "$_p" == "$_name" ]]; then
-          echo "ERROR: runtime samples_list/pairs_list overlap at $_name; cannot distinguish bulk samples from pair IDs" >&2
-          exit 1
-        fi
-      done
-    done
     for _name in "${_all_names[@]}"; do
       [ -n "$_name" ] || continue
       if [[ ",$bulk_groups," != *",$_name,"* ]]; then
@@ -694,11 +769,15 @@ input = ["{config.result_path}/genome_tracks/merged_bams/{sc_group}.bam", "main.
 output = ["{config.result_path}/genome_tracks/bigWigs/{sc_group}.bw"]
 log = "logs/rules/coverage_sc_{sc_group}.log"
 when = "config.sc_enabled"
-depends_on = ["merge_sc_bams"]
+depends_on = ["merge_sc_bams", "validate_bulk_samples"]
 shell = """
 set -euo pipefail
 out={output[0]}
 log="$out.log"
+pair_ids="{config.pairs_list}"
+case ",$pair_ids," in
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} is a configured pair ID; pair IDs are plot targets and cannot be single-cell groups" >&2; exit 1 ;;
+esac
 # Same shared-namespace guard as merge_sc_bams (bigWigs/ is shared with the
 # bulk coverage rule, which expands over every [[sample_groups]] entry); fail
 # before deleting a bulk bigWig on a name collision. The engine expands bulk
@@ -711,7 +790,6 @@ log="$out.log"
 # non-enumerable discovery sources, and undeclared runtime pair IDs all fail
 # closed. Extracted-shell fallback mirrors this using rendered lists.
 all_samples="{config.samples_list}"
-pair_ids="{config.pairs_list}"
 bulk_groups=""
 if [ -f main.oxoflow ] && [ -f scripts/export_config.py ]; then
   if ! bulk_groups=$(python3 scripts/export_config.py --runtime-bulk-samples main.oxoflow "$all_samples" "$pair_ids"); then
@@ -735,19 +813,46 @@ else
       fi
     done
   done
-  _pairs_all_present=0
-  if [ "${#_pair_names[@]}" -gt 0 ]; then
-    _pairs_all_present=1
+  _overlap=0
+  for _name in "${_all_names[@]}"; do
+    [ -n "$_name" ] || continue
+    _is_pair=0
     for _p in "${_pair_names[@]}"; do
       [ -n "$_p" ] || continue
-      _found=0
-      for _name in "${_all_names[@]}"; do
-        if [[ "$_p" == "$_name" ]]; then _found=1; break; fi
-      done
-      if [ "$_found" -ne 1 ]; then _pairs_all_present=0; break; fi
+      if [[ "$_p" == "$_name" ]]; then _is_pair=1; break; fi
     done
-  fi
-  if [ "$_pairs_all_present" -eq 1 ]; then
+    if [ "$_is_pair" -eq 1 ]; then
+      _overlap=1
+      continue
+    fi
+    if [[ "$_name" == "{sc_group}" ]]; then
+      echo "ERROR: single-cell group {sc_group} collides with a bulk group in runtime/declared bulk samples ($all_samples); keep sc and bulk group names disjoint" >&2
+      exit 1
+    fi
+  done
+  if [ "$_overlap" -eq 1 ]; then
+    _sorted_union=$( { for _c in "${_cohort_names[@]}"; do
+        [ -n "$_c" ] || continue
+        printf '%s\n' "$_c"
+      done
+      for _p in "${_pair_names[@]}"; do
+        [ -n "$_p" ] || continue
+        printf '%s\n' "$_p"
+      done; } | LC_ALL=C sort | paste -sd, - )
+    _original=$(IFS=,; printf '%s' "${_all_names[*]}")
+    if [ "$_original" != "$_sorted_union" ]; then
+      _overlap_names=""
+      for _name in "${_all_names[@]}"; do
+        for _p in "${_pair_names[@]}"; do
+          if [[ "$_p" == "$_name" ]]; then
+            _overlap_names="${_overlap_names:+$_overlap_names,}$_name"
+            break
+          fi
+        done
+      done
+      echo "ERROR: runtime samples_list/pairs_list overlap at $_overlap_names; cannot distinguish bulk samples from pair IDs" >&2
+      exit 1
+    fi
     for _name in "${_all_names[@]}"; do
       [ -n "$_name" ] || continue
       _is_pair=0
@@ -761,16 +866,6 @@ else
       fi
     done
   else
-    for _name in "${_all_names[@]}"; do
-      [ -n "$_name" ] || continue
-      for _p in "${_pair_names[@]}"; do
-        [ -n "$_p" ] || continue
-        if [[ "$_p" == "$_name" ]]; then
-          echo "ERROR: runtime samples_list/pairs_list overlap at $_name; cannot distinguish bulk samples from pair IDs" >&2
-          exit 1
-        fi
-      done
-    done
     for _name in "${_all_names[@]}"; do
       [ -n "$_name" ] || continue
       if [[ ",$bulk_groups," != *",$_name,"* ]]; then

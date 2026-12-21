@@ -582,14 +582,15 @@ def _load_document(path):
         return parse_toml_fallback(fh.read())
 
 
-def _workflow_sample_sources(document):
-    """Return (sorted bulk samples, sorted pair IDs) from explicit tables.
+def _workflow_sample_sources_full(document):
+    """Return (sorted bulk, sorted pairs, declared bulk, declared pairs).
 
-    Used by the single-cell collision guards to compare against the
-    workflow's declared bulk sample sources instead of subtracting pair IDs
-    from the engine-derived samples_list. Fails closed on non-enumerable
-    discovery sources, duplicate/ambiguous identifiers, and any [[pairs]]
-    pair_id that collides with a bulk sample name.
+    Used by the collision guards to compare against the workflow's declared
+    bulk/pair sources instead of trusting a set-equality shortcut on the
+    engine-derived samples_list. Fails closed on non-enumerable discovery
+    sources, duplicate/ambiguous identifiers, and any [[pairs]] pair_id that
+    collides with a bulk sample name. Declaration order is retained for
+    baseline-order validation (e.g. --samples ready).
     """
     workflow = document.get("workflow", {})
     if not isinstance(workflow, dict):
@@ -615,6 +616,7 @@ def _workflow_sample_sources(document):
     group_names = set()
     seen = {}
     samples = []
+    samples_declared = []
     for idx, group in enumerate(groups):
         if not isinstance(group, dict):
             raise ValueError(
@@ -649,10 +651,12 @@ def _workflow_sample_sources(document):
                         sample, seen[sample], name))
             seen[sample] = name
             samples.append(sample)
+            samples_declared.append(sample)
     pairs = document.get("pairs", [])
     if not isinstance(pairs, list):
         raise ValueError("[[pairs]] must be an array of tables")
     pair_ids = set()
+    pair_ids_declared = []
     for idx, pair in enumerate(pairs):
         if not isinstance(pair, dict):
             raise ValueError("[[pairs]] entry {} must be a table".format(idx))
@@ -669,12 +673,20 @@ def _workflow_sample_sources(document):
                 "duplicate [[pairs]] pair_id {!r}; duplicate identifiers "
                 "create ambiguity".format(pair_id))
         pair_ids.add(pair_id)
+        pair_ids_declared.append(pair_id)
         if pair_id in seen:
             raise ValueError(
                 "pair_id {!r} collides with a bulk sample name from "
                 "[[sample_groups]] entry {!r}; keep pair IDs disjoint from "
                 "bulk samples".format(pair_id, seen[pair_id]))
-    return sorted(samples), sorted(pair_ids)
+    return (sorted(samples), sorted(pair_ids),
+            samples_declared, pair_ids_declared)
+
+
+def _workflow_sample_sources(document):
+    """Return (sorted bulk sample names, sorted pair IDs)."""
+    result = _workflow_sample_sources_full(document)
+    return result[0], result[1]
 
 
 def workflow_bulk_samples(document):
@@ -702,13 +714,23 @@ def resolve_runtime_bulk_samples(document, runtime_samples_list,
     source for pair IDs and for baseline validation; the rendered runtime
     lists are authoritative for the selected bulk samples:
       - baseline (runtime samples_list is exactly the declared bulk+pair union
-        and pairs_list matches declared pairs, any order) -> declared bulk;
-      - runtime overrides/filters: pair IDs are not mixed into samples_list,
-        so any overlap with the runtime pairs_list is ambiguous and fails
-        closed; otherwise the runtime samples_list is the authoritative bulk
-        sample list.
+        in the engine canonical order -- lexicographically sorted by default,
+        or declaration order for ready/explicit full filters -- and pairs_list
+        matches the declared pairs) -> declared bulk;
+      - any other overlap between samples_list and declared/runtime pair IDs is
+        ambiguous and fails closed. This check runs independently of set
+        equality: a runtime +@sheet that adds all declared pair IDs as extra
+        bulk samples can render the same *set* -- or even the same canonical
+        declaration order -- as the baseline union. Order alone cannot
+        distinguish every runtime sheet from ready at this helper boundary;
+        the workflow shell also depends on validate_bulk_samples, which
+        rejects pair-ID bulk samples by name for every selected bulk sample
+        before guarded rules run;
+      - otherwise the runtime samples_list is the authoritative bulk sample
+        list.
     """
-    bulk_static, pairs_static = _workflow_sample_sources(document)
+    (bulk_static, pairs_static, bulk_declared,
+     pairs_declared) = _workflow_sample_sources_full(document)
     samples = _split_runtime_list(runtime_samples_list, "samples_list")
     pairs = _split_runtime_list(runtime_pairs_list, "pairs_list")
     if len(set(samples)) != len(samples):
@@ -725,12 +747,22 @@ def resolve_runtime_bulk_samples(document, runtime_samples_list,
             "runtime pairs_list contains undeclared pair_id(s) {}; refusing "
             "collision guard".format(", ".join(undeclared_pairs)))
     static_union = set(bulk_static) | set(pairs_static)
-    if set(samples) == static_union and set(pairs) == set(pairs_static):
-        # No effective sample-selection override; the engine may reorder the
-        # union (e.g. --samples ready), but the declared bulk set is exact.
-        return bulk_static
-    overlap = sorted(set(samples) & set(pairs))
+    canonical_baselines = {
+        tuple(sorted(static_union)),
+        tuple(list(bulk_declared) + list(pairs_declared)),
+    }
+    # Check overlap against both declared and rendered pair IDs: a runtime
+    # @sheet replacement can drop pairs_list from the rendered config while
+    # still selecting a declared pair ID as a bulk sample.
+    overlap = sorted(set(samples) & (set(pairs) | set(pairs_static)))
     if overlap:
+        baseline = (
+            set(samples) == static_union
+            and set(pairs) == set(pairs_static)
+            and tuple(samples) in canonical_baselines
+        )
+        if baseline:
+            return bulk_static
         raise ValueError(
             "runtime samples_list/pairs_list overlap at {}; cannot distinguish "
             "bulk samples from pair IDs; keep runtime sample IDs disjoint from "
@@ -744,9 +776,11 @@ def workflow_sc_group_names(document):
     Reads all [[values]] entries named sc_group (the engine expands sc rules
     over these) plus config.sc_groups (track-consumer groups), validates the
     workflow's static declarations, and fails closed on duplicate/malformed
-    sc-group identifiers. Used by the bulk rules' collision guards.
+    sc-group identifiers or any sc_group matching a declared [[pairs]] pair_id
+    (pair IDs are plot targets and cannot be single-cell track groups). Used
+    by the bulk/validation collision guards.
     """
-    _workflow_sample_sources(document)
+    _, pair_ids = _workflow_sample_sources(document)
     values = document.get("values", [])
     if not isinstance(values, list):
         raise ValueError("[[values]] must be an array of tables")
@@ -801,6 +835,12 @@ def workflow_sc_group_names(document):
                 if part not in seen:
                     seen[part] = "config"
                     names.append(part)
+    for sc_group in names:
+        if sc_group in pair_ids:
+            raise ValueError(
+                "sc_group id {!r} collides with a [[pairs]] pair_id; pair IDs "
+                "are plot targets and cannot be single-cell groups".format(
+                    sc_group))
     return sorted(names)
 
 
