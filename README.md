@@ -137,7 +137,10 @@ Derived from `main.oxoflow`:
   `main.oxoflow`) as inputs so external `--workdir` targeted runs
   source-link helper scripts even when invoked inside `$()`; a static guard
   sweeps the whole workflow for undeclared dynamic/variable/transitive script
-  references. Extracted shells outside a workflow tree fall back to the
+  references, including command-substitution/backtick path tails (`$()`,
+  backticks, `$VAR`/`${VAR}`, globs `*`/`?`/`[]`, nested/combined forms) and
+  dynamic script extensions under `scripts/`, while ignoring non-script shell
+  expansions/literals (e.g. log/README/txt paths). Extracted shells outside a workflow tree fall back to the
   rendered `samples_list`/`pairs_list` rules: overlap is accepted only for
   the canonical sorted baseline union; any other overlap (including all-pair
   runtime sheets) fails closed, runtime overrides without overlap are used
@@ -324,8 +327,9 @@ lists:
   exist; it is also exported verbatim by `config_export`).
 `test/test_scripts.py` and `test/test_script_linking.py` assert static
 disjointness, guard source, and that every shell script reference (including
-`$()`, variable/directory references, and transitive script chains) is
-declared as a rule input; `test/run_rules.py` renders and executes extra
+`$()`, backtick and variable/directory path tails, globs, dynamic extensions
+and transitive script chains, nested/combined forms, with non-script
+expansions/literals ignored) is declared as a rule input; `test/run_rules.py` renders and executes extra
 `[[sample_groups]]` entries, pair/bulk overlaps, and runtime sample-list
 overrides with mutations; `test/engine_workdir_checks.py` runs the real
 engine test workflow with fresh external `--workdir`s and runtime `--samples`
@@ -404,9 +408,13 @@ plain+gzip and malformed BED handling, duplicate-gene/negative-start tests
 and mutations, stale-link cleanup, bulk/sc group-disjointness config guard,
 conda pin audit, pip-lock hash/Requires-Dist closure and mutation checks,
 container-directive sweep; plus `test/test_script_linking.py`: static sweep
-requiring every shell-referenced script (including `$()`, variable/directory
-references, and transitive script chains) to be a declared rule input, with
-mutation tests; and `test/test_export_config_toml.py`: differential
+requiring every shell-referenced script -- including command-substitution and
+backtick script-path tails (`scripts/$(basename helper).py`,
+``scripts/`echo helper`.py``), `$VAR`/`${VAR}`, globs `*`/`?`/`[]`, dynamic
+extensions, nested/combined forms, variable/directory references, and
+transitive script chains -- to be a declared rule input, with false-positive
+tests for non-script expansions/literals and mutation tests that disable
+detection; and `test/test_export_config_toml.py`: differential
 valid/invalid TOML matrices against `tomllib` (including lone-CR/CRLF CLI
 cases), a real pre-3.11 interpreter run when available,
 `workflow_bulk_samples`/`--bulk-samples`, `resolve_runtime_bulk_samples`/
