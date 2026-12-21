@@ -136,18 +136,31 @@ Derived from `main.oxoflow`:
   script-using rules declare `scripts/...` (and the guard rules declare
   `main.oxoflow`) as inputs so external `--workdir` targeted runs
   source-link helper scripts even when invoked inside `$()`; a static guard
-  sweeps the whole workflow for undeclared script references. It is
-  fail-closed for any shell token rooted at `scripts/` (or a tracked
-  `VAR=scripts` directory variable): any dynamic/glob (`*`, `?`, `[]`,
-  POSIX classes), command-substitution/backtick interpolation, quote-adjacent
-  concatenation, partial/globbed extension, variable-carried filename, or
-  nested/combined form is unresolved dynamic even without a literal script
-  extension. Fully literal script paths must be declared inputs; fully literal
-  non-script files under `scripts/` (e.g. `README.md`) are allowed. Words
-  outside `scripts/` are flagged only when script-like (dynamic slash paths
-  with a script extension/glob or untracked variable-prefixed script paths),
-  so clearly non-script expansions such as `$(date).log` outside `scripts/`
-  are ignored. Extracted shells outside a workflow tree fall back to the
+  sweeps the whole workflow for undeclared script references. It parses shell
+  commands and applies a fail-closed rule to script positions: for
+  interpreter commands (`python`/`python3`, `bash`/`sh`/`zsh`/`dash`/etc.,
+  `Rscript`, `perl`/`ruby`/`node`/`php`/`lua`/`julia`, `awk -f`; respecting
+  `-c`/`-m`/`-e` inline-code and `awk -f` semantics), the positional
+  script-file argument (the first non-option argument after interpreter
+  options) must be a fully literal path resolving to declared input scripts;
+  direct executable script-path command words are checked the same way, and
+  shell `bash -c`/`sh -c` code is recursively analyzed. Any shell expansion
+  (`$VAR`, `${...}`, `$(...)`, backticks), glob (`*`, `?`, `[]`, POSIX
+  classes), quote-adjacent variable splice, partial/globbed extension,
+  variable-carried basename+extension, tracked `VAR=scripts` directory
+  concatenation, or unresolved assignment-derived content in that script
+  position is unresolved dynamic -- even without a literal script extension
+  and even when a known assignment gives a recognizable preview (e.g.
+  `SDIR=scripts/; python3 ${SDIR}helper.py`, `P=scripts/helper; python3 $P.py`).
+  Fully literal script paths must be declared inputs; fully literal
+  non-script files under `scripts/` (e.g. `README.md`) are allowed when not
+  used as a script argument. Non-script options, arguments and data paths
+  (e.g. `--outdir $OUT`, `--threads $T`, data globs, `$(date).log`) are not
+  treated as script invocations even when they contain literal or dynamic
+  script-extension names; only interpreter script positions and direct
+  script-like command words are checked (dynamic script-like command words
+  outside `scripts/`, e.g. `$(pwd)/helper.py`, are flagged fail-closed).
+  Extracted shells outside a workflow tree fall back to the
   rendered `samples_list`/`pairs_list` rules: overlap is accepted only for
   the canonical sorted baseline union; any other overlap (including all-pair
   runtime sheets) fails closed, runtime overrides without overlap are used
@@ -333,13 +346,22 @@ lists:
   entries are declared (the engine-derived value overrides it whenever pairs
   exist; it is also exported verbatim by `config_export`).
 `test/test_scripts.py` and `test/test_script_linking.py` assert static
-disjointness, guard source, and a fail-closed sweep for shell references under
-`scripts/` (quoted/adjacent `$()`/backtick/`${VAR}` path tails, partial and
-globbed extensions such as `helper.p?`/`helper.[p]y`/`helper.*`, `scripts/*`,
-variable-carried filenames like `H=helper.py; scripts/$H`, tracked
-`VAR=scripts` quote-concatenations like `"$SDIR/name".py`, nested/combined
-forms, and transitive script chains; fully literal non-script files under
-`scripts/` and clearly non-script expansions outside `scripts/` are ignored);
+disjointness, guard source, and a command-aware fail-closed sweep for shell
+script invocations: interpreter positional script arguments (Python, shells,
+Rscript, perl/ruby/node/php/lua/julia, awk `-f`, with `-c`/`-m`/`-e` inline
+semantics and recursive shell `-c` code) and direct executable script paths
+must be fully literal declared inputs. Dynamic `$()`/backtick/`${VAR}` tails,
+quoted/adjacent splices, partial/globbed extensions such as
+`helper.p?`/`helper.[p]y`/`helper.*`, `scripts/*`, variable-carried
+filenames (`H=helper.py; scripts/$H`), tracked trailing-slash scripts
+directories concatenated without a literal slash
+(`SDIR=scripts/; python3 ${SDIR}helper.py`), variable-carried prefixes plus
+appended extensions (`P=scripts/helper; python3 $P.py`), nested/combined
+forms and transitive script chains are unresolved dynamic; non-script options
+and data globs (`--outdir $OUT`, `--threads $T`, `data/*.bam`, `$(date).log`),
+fully literal non-script paths (`scripts/README.md`), safe inline evaluation
+(`python3 -c`, `bash -c`, `Rscript -e`, `perl -ne`, `awk` inline) and
+clearly non-script expansions outside `scripts/` are ignored;
 `test/run_rules.py` renders and executes extra
 `[[sample_groups]]` entries, pair/bulk overlaps, and runtime sample-list
 overrides with mutations; `test/engine_workdir_checks.py` runs the real
@@ -418,20 +440,25 @@ simulated Python-without-`tomllib` run and Python 3.8 syntax guard,
 plain+gzip and malformed BED handling, duplicate-gene/negative-start tests
 and mutations, stale-link cleanup, bulk/sc group-disjointness config guard,
 conda pin audit, pip-lock hash/Requires-Dist closure and mutation checks,
-container-directive sweep; plus `test/test_script_linking.py`: fail-closed
-static sweep flagging any dynamic/glob/interpolation/quote-concatenated/
-variable-carried reference rooted at `scripts/` -- including quoted-suffix
-forms (`"scripts/$(basename ucsc_hub)".py`, ``"scripts/`echo ucsc_hub`".py``,
-`"scripts/${NAME}".py`, `"$SDIR/ucsc_hub".py`), extension globs
-(`scripts/helper.p?`, `scripts/helper.[p]y`, `scripts/helper.*`,
-`scripts/*`), variable-carried filenames (`H=helper.py; scripts/$H`),
-`$VAR`/`${VAR}`, nested/combined forms, dynamic extensions, and transitive
-script chains -- as unresolved dynamic regardless of extension, while fully
-literal script paths must be declared, fully literal non-script files under
-`scripts/` and non-script expansions outside `scripts/` are allowed, with
-false-positive tests and mutation tests that disable detection; and `test/test_export_config_toml.py`: differential
-valid/invalid TOML matrices against `tomllib` (including lone-CR/CRLF CLI
-cases), a real pre-3.11 interpreter run when available,
+container-directive sweep; plus `test/test_script_linking.py`: command-aware
+fail-closed sweep requiring interpreter positional script arguments and
+direct executable script command words to be fully literal declared inputs --
+including quoted-suffix substitutions/backticks
+(`"scripts/$(basename ucsc_hub)".py`, ``"scripts/`echo ucsc_hub`".py``,
+`"scripts/${NAME}".py`), globbed extensions (`helper.p?`, `helper.[p]y`,
+`helper.*`, `scripts/*`), variable-carried filenames/prefix+extension
+(`H=helper.py; scripts/$H`, `P=scripts/helper; python3 $P.py`), tracked
+trailing-slash directory concatenation (`SDIR=scripts/; python3
+${SDIR}helper.py`, `SDIR="scripts/"; python3 ${SDIR}helper.py`), nested
+`$(basename ...)`/quoted splices, recursive `bash -c`/`sh -c` code, other
+interpreter options (`bash -euo pipefail ...`), and transitive script chains
+-- while safe inline `-c`/`-m`/`-e` execution, non-script options/data globs
+(`--outdir $OUT`, `--threads $T`, `data/*.bam`, `$(date).log`), literal
+non-script files (`scripts/README.md`) and non-script expansions outside
+`scripts/` are allowed; with regression, false-positive, and mutation tests
+that disable dynamic detection; and `test/test_export_config_toml.py`:
+differential valid/invalid TOML matrices against `tomllib` (including
+lone-CR/CRLF CLI cases), a real pre-3.11 interpreter run when available,
 `workflow_bulk_samples`/`--bulk-samples`, `resolve_runtime_bulk_samples`/
 `--runtime-bulk-samples`, `workflow_sc_group_names`/`--sc-group-names`
 explicit/runtime-source and fail-closed overlap/duplicate tests, and mutation
