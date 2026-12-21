@@ -146,6 +146,10 @@ INVALID_TOML_CASES = {
     "invalid_time": "[config]\na = 25:00:00\n",
     "invalid_timezone": "[config]\na = 2020-01-01T00:00:00+24:00\n",
     "statement_no_newline": "[config]\na = 1 b = 2\n",
+    "lone_cr_line_endings": "[config]\na = 1\rb = 2\r",
+    "lone_cr_in_comment": "[config]\na = 1 # c\rb = 2\r",
+    "bare_cr_multiline_literal": "a = '''x\ry'''\n",
+    "bare_cr_multiline_basic": 'a = """x\ry"""\n',
     "bom_prefix": "\ufeff[config]\na = 1\n",
 }
 
@@ -414,6 +418,125 @@ class TestFallbackMutations(unittest.TestCase):
         with self.assertRaises(AssertionError):
             differential_check(parse)
 
+    def test_mutation_load_config_universal_newlines_detected(self):
+        old = ('    with open(path, "r", encoding="utf-8", newline="") as fh:\n'
+               '        return parse_toml_fallback(fh.read())\n')
+        self.assertEqual(self.source.count(old), 1)
+        new = ('    with open(path, "r", encoding="utf-8") as fh:\n'
+               '        return parse_toml_fallback(fh.read())\n')
+        mutant = _load_module_from_source(
+            self.source.replace(old, new, 1), "newline_mutant")
+        original = _load_module_from_source(self.source, "newline_original")
+        mutant["tomllib"] = None
+        original["tomllib"] = None
+        with tempfile.TemporaryDirectory(prefix="cr-mutant-") as tmp:
+            wf = Path(tmp) / "cr.oxoflow"
+            wf.write_bytes(b"[config]\na = 1\rb = 2\r")
+            with self.assertRaises(ValueError):
+                original["load_config"](str(wf))
+            self.assertEqual(
+                mutant["load_config"](str(wf)), {"a": 1, "b": 2})
+
+
+class TestWorkflowBulkSamples(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load_export_module()
+
+    def _samples(self, text):
+        return self.mod.workflow_bulk_samples(
+            tomllib.loads(text))
+
+    def test_explicit_bulk_samples_ignore_pairs(self):
+        samples = self._samples(
+            '[workflow]\nname = "w"\n'
+            '[[sample_groups]]\nname = "cohort"\n'
+            'samples = ["untreated", "treated"]\n'
+            '[[sample_groups]]\nname = "batch"\n'
+            'samples = ["b1", "b2"]\n'
+            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n'
+            '[[pairs]]\npair_id = "chr1-1000-2000"\n'
+            'experiment = "chr1-1000-2000"\n')
+        self.assertEqual(samples, ["b1", "b2", "treated", "untreated"])
+        shipped = (ROOT / "main.oxoflow").read_text()
+        self.assertEqual(
+            self.mod.workflow_bulk_samples(tomllib.loads(shipped)),
+            ["treated", "untreated"])
+
+    def test_pair_id_bulk_overlap_and_duplicates_fail_closed(self):
+        base = (
+            '[workflow]\nname = "w"\n'
+            '[[sample_groups]]\nname = "cohort"\n'
+            'samples = ["untreated", "treated"]\n')
+        bad = [
+            (base + '[[pairs]]\npair_id = "treated"\n'
+             'experiment = "treated"\n',
+             "pair_id 'treated' collides with a bulk sample name"),
+            (base +
+             '[[sample_groups]]\nname = "batch"\n'
+             'samples = ["b1", "treated"]\n',
+             "duplicate bulk sample id 'treated'"),
+            (base + '[[sample_groups]]\nname = "cohort"\n'
+             'samples = ["c1"]\n',
+             "duplicate [[sample_groups]] name 'cohort'"),
+            (base + '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n'
+             '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n',
+             "duplicate [[pairs]] pair_id 'Tmem26'"),
+            ('[workflow]\nname = "w"\nsample_groups_file = "groups.tsv"\n'
+             '[[sample_groups]]\nname = "cohort"\nsamples = ["s1"]\n',
+             "cannot enumerate bulk samples/pairs from "
+             "workflow.sample_groups_file"),
+            ('[workflow]\nname = "w"\nsample_pattern = "bam/*.bam"\n'
+             '[[sample_groups]]\nname = "cohort"\nsamples = ["s1"]\n',
+             "cannot enumerate bulk samples/pairs from "
+             "workflow.sample_pattern"),
+            ('[config]\nsample_pattern = "bam/*.bam"\n'
+             '[[sample_groups]]\nname = "cohort"\nsamples = ["s1"]\n',
+             "cannot enumerate bulk samples/pairs from "
+             "config.sample_pattern"),
+            ('[workflow]\nname = "w"\n',
+             "declares no [[sample_groups]] entries"),
+            (base + '[[pairs]]\nexperiment = "x"\n',
+             "needs a non-empty pair_id"),
+        ]
+        for text, needle in bad:
+            with self.assertRaises(ValueError, msg=needle) as ctx:
+                self._samples(text)
+            self.assertIn(needle, str(ctx.exception))
+
+    def test_bulk_samples_cli_parity_and_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="bulk-samples-") as tmp:
+            tmp_path = Path(tmp)
+            ok = tmp_path / "ok.oxoflow"
+            ok.write_text(
+                '[workflow]\nname = "w"\n'
+                '[[sample_groups]]\nname = "cohort"\n'
+                'samples = ["untreated", "treated"]\n'
+                '[[sample_groups]]\nname = "batch"\n'
+                'samples = ["b1"]\n'
+                '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n')
+            for py in (PY, "/usr/bin/python3"):
+                if py != PY and not os.path.exists(py):
+                    continue
+                proc = subprocess.run(
+                    [py, str(SCRIPT), "--bulk-samples", str(ok)],
+                    capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(),
+                                 "b1,treated,untreated")
+            overlap = tmp_path / "overlap.oxoflow"
+            overlap.write_text(
+                '[workflow]\nname = "w"\n'
+                '[[sample_groups]]\nname = "cohort"\n'
+                'samples = ["untreated", "treated"]\n'
+                '[[pairs]]\npair_id = "treated"\nexperiment = "treated"\n')
+            proc = subprocess.run(
+                [PY, str(SCRIPT), "--bulk-samples", str(overlap)],
+                capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("pair_id 'treated' collides with a bulk sample name",
+                          proc.stderr)
+
 
 class TestRealPre311Interpreter(unittest.TestCase):
     @staticmethod
@@ -547,10 +670,29 @@ class TestRealPre311Interpreter(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0,
                                  "{}: {}".format(name, proc.stderr))
                 self.assertEqual(json.loads(out.read_text()), expected, name)
-            # Representative invalid TOML through the real CLI.
-            for name in ("duplicate_key", "bad_underscore_double"):
+            # Valid CRLF CLI parity between the real pre-3.11 fallback and
+            # the tomllib interpreter.
+            crlf_wf = tmp_path / "crlf.oxoflow"
+            crlf_wf.write_bytes(b"[config]\r\na = 1\r\nb = [2,\r\n3]\r\n")
+            crlf_outputs = []
+            for py_exec in (py, PY):
+                crlf_out = tmp_path / (
+                    "crlf-" + ("pre311" if py_exec == py else "tomllib") + ".json")
+                proc = subprocess.run(
+                    [py_exec, str(SCRIPT), str(crlf_wf), str(crlf_out)],
+                    capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                crlf_outputs.append(crlf_out.read_bytes())
+            self.assertEqual(crlf_outputs[0], crlf_outputs[1])
+            self.assertEqual(json.loads(crlf_outputs[0]), {"a": 1, "b": [2, 3]})
+            # Representative invalid TOML through the real CLI, including lone
+            # CR files (universal-newline translation would have accepted
+            # them on Python <3.11).
+            for name in ("duplicate_key", "bad_underscore_double",
+                         "lone_cr_line_endings", "lone_cr_in_comment",
+                         "bare_cr_multiline_literal"):
                 wf = tmp_path / ("invalid-" + name + ".oxoflow")
-                wf.write_text(INVALID_TOML_CASES[name])
+                wf.write_bytes(INVALID_TOML_CASES[name].encode("utf-8"))
                 out = tmp_path / ("invalid-" + name + ".json")
                 proc = subprocess.run(
                     [py, str(SCRIPT), str(wf), str(out)],
@@ -559,6 +701,25 @@ class TestRealPre311Interpreter(unittest.TestCase):
                 self.assertIn("invalid TOML", proc.stderr, name)
                 self.assertIn("line ", proc.stderr, name)
                 self.assertFalse(out.exists(), name)
+            # Guard helper under the real pre-3.11 interpreter: explicit bulk
+            # samples parse and pair/bulk overlap fails closed.
+            proc = subprocess.run(
+                [py, str(SCRIPT), "--bulk-samples", str(ROOT / "main.oxoflow")],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "treated,untreated")
+            overlap = tmp_path / "overlap.oxoflow"
+            overlap.write_text(
+                '[workflow]\nname = "w"\n'
+                '[[sample_groups]]\nname = "cohort"\n'
+                'samples = ["untreated", "treated"]\n'
+                '[[pairs]]\npair_id = "treated"\nexperiment = "treated"\n')
+            proc = subprocess.run(
+                [py, str(SCRIPT), "--bulk-samples", str(overlap)],
+                capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("pair_id 'treated' collides with a bulk sample name",
+                          proc.stderr)
 
 
 if __name__ == "__main__":

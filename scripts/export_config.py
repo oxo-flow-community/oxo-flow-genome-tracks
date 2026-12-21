@@ -7,6 +7,7 @@ Upstream json.dump()s the loaded Snakemake config dict into
 
 Usage:
   export_config.py WORKFLOW.oxoflow OUT.yaml
+  export_config.py --bulk-samples WORKFLOW.oxoflow
 
 Runs on the system python3 (Python 3.8+ syntax, stdlib only). On Python 3.11+
 the stdlib `tomllib` parses the workflow; on older system pythons (for example
@@ -571,24 +572,136 @@ def parse_config_fallback(text):
     return parse_toml_fallback(text).get("config", {})
 
 
-def load_config(path):
+def _load_document(path):
     if tomllib is not None:
         with open(path, "rb") as fh:
-            return tomllib.load(fh).get("config", {})
-    with open(path, "r", encoding="utf-8") as fh:
-        return parse_config_fallback(fh.read())
+            return tomllib.load(fh)
+    # newline="" preserves lone CR so the fallback parser rejects it exactly
+    # like tomllib (universal newlines would silently turn CR into LF).
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return parse_toml_fallback(fh.read())
+
+
+def workflow_bulk_samples(document):
+    """Return explicit bulk sample names from [[sample_groups]].
+
+    Used by the single-cell collision guards to compare against the
+    workflow's declared bulk sample sources instead of subtracting pair IDs
+    from the engine-derived samples_list. Fails closed on non-enumerable
+    discovery sources, duplicate/ambiguous identifiers, and any [[pairs]]
+    pair_id that collides with a bulk sample name.
+    """
+    workflow = document.get("workflow", {})
+    if not isinstance(workflow, dict):
+        raise ValueError("invalid workflow: [workflow] must be a table")
+    tables = [("workflow", workflow)]
+    config_table = document.get("config", {})
+    if isinstance(config_table, dict):
+        tables.append(("config", config_table))
+    for table_name, table in tables:
+        for key in ("sample_groups_file", "sample_pattern", "pairs_file",
+                    "pairs_pattern"):
+            value = table.get(key)
+            if value not in (None, ""):
+                raise ValueError(
+                    "collision guard cannot enumerate bulk samples/pairs from "
+                    "{}.{}; declare them inline in [[sample_groups]]/[[pairs]]"
+                    .format(table_name, key))
+    groups = document.get("sample_groups", [])
+    if not isinstance(groups, list) or not groups:
+        raise ValueError(
+            "workflow declares no [[sample_groups]] entries; collision guard "
+            "cannot enumerate bulk sample names")
+    group_names = set()
+    seen = {}
+    samples = []
+    for idx, group in enumerate(groups):
+        if not isinstance(group, dict):
+            raise ValueError(
+                "[[sample_groups]] entry {} must be a table".format(idx))
+        name = group.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(
+                "[[sample_groups]] entry {} needs a non-empty name".format(idx))
+        if name in group_names:
+            raise ValueError(
+                "duplicate [[sample_groups]] name {!r}; duplicate identifiers "
+                "create ambiguous bulk fan-out".format(name))
+        group_names.add(name)
+        members = group.get("samples")
+        if not isinstance(members, list):
+            raise ValueError(
+                "[[sample_groups]] entry {!r} needs a samples array".format(
+                    name))
+        for sample in members:
+            if not isinstance(sample, str) or not sample:
+                raise ValueError(
+                    "[[sample_groups]] entry {!r} has an empty/non-string "
+                    "sample id".format(name))
+            if any(ch in sample for ch in (",", "\n", "\r")):
+                raise ValueError(
+                    "bulk sample id {!r} contains a comma/newline and cannot "
+                    "be guarded unambiguously".format(sample))
+            if sample in seen:
+                raise ValueError(
+                    "duplicate bulk sample id {!r} in [[sample_groups]] "
+                    "entries {!r} and {!r}".format(
+                        sample, seen[sample], name))
+            seen[sample] = name
+            samples.append(sample)
+    pairs = document.get("pairs", [])
+    if not isinstance(pairs, list):
+        raise ValueError("[[pairs]] must be an array of tables")
+    pair_ids = set()
+    for idx, pair in enumerate(pairs):
+        if not isinstance(pair, dict):
+            raise ValueError("[[pairs]] entry {} must be a table".format(idx))
+        pair_id = pair.get("pair_id")
+        if not isinstance(pair_id, str) or not pair_id:
+            raise ValueError(
+                "[[pairs]] entry {} needs a non-empty pair_id".format(idx))
+        if any(ch in pair_id for ch in (",", "\n", "\r")):
+            raise ValueError(
+                "pair_id {!r} contains a comma/newline and cannot be guarded "
+                "unambiguously".format(pair_id))
+        if pair_id in pair_ids:
+            raise ValueError(
+                "duplicate [[pairs]] pair_id {!r}; duplicate identifiers "
+                "create ambiguity".format(pair_id))
+        pair_ids.add(pair_id)
+        if pair_id in seen:
+            raise ValueError(
+                "pair_id {!r} collides with a bulk sample name from "
+                "[[sample_groups]] entry {!r}; keep pair IDs disjoint from "
+                "bulk samples".format(pair_id, seen[pair_id]))
+    return sorted(samples)
+
+
+def load_config(path):
+    return _load_document(path).get("config", {})
 
 
 def main():
-    if len(sys.argv) != 3:
-        print("usage: export_config.py WORKFLOW.oxoflow OUT.yaml", file=sys.stderr)
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "--bulk-samples":
+        try:
+            samples = workflow_bulk_samples(_load_document(args[1]))
+        except (ValueError, OSError) as exc:
+            print("export_config.py: {}".format(exc), file=sys.stderr)
+            return 1
+        print(",".join(samples))
+        return 0
+    if len(args) != 2:
+        print("usage: export_config.py WORKFLOW.oxoflow OUT.yaml\n"
+              "       export_config.py --bulk-samples WORKFLOW.oxoflow",
+              file=sys.stderr)
         return 1
     try:
-        config = load_config(sys.argv[1])
+        config = load_config(args[0])
     except (ValueError, OSError) as exc:
         print("export_config.py: {}".format(exc), file=sys.stderr)
         return 1
-    with open(sys.argv[2], "w") as outfile:
+    with open(args[1], "w") as outfile:
         json.dump(config, outfile)
     return 0
 

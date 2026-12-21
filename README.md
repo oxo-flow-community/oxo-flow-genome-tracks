@@ -114,9 +114,15 @@ Derived from `main.oxoflow`:
   graph entirely. Single-cell group names must be disjoint from bulk group
   names: `merge_sc_bams` and `coverage_sc` fail closed at the top of their
   shell (before deleting any shared output) when an sc group equals any bulk
-  sample name across **all** `[[sample_groups]]` entries (the engine-derived
-  `config.samples_list` minus the `[[pairs]]` `config.pairs_list` pair IDs),
-  and a static test guards the shipped config/tables.
+  sample name across **all** `[[sample_groups]]` entries, and when a
+  `[[pairs]]` `pair_id` collides with a bulk sample name or duplicate
+  identifiers create ambiguity. The guard reads the explicit
+  `[[sample_groups]]`/`[[pairs]]` declarations from the workflow file via
+  `scripts/export_config.py --bulk-samples` (workflow file declared as rule
+  input); extracted shells outside a workflow tree fall back to
+  `config.samples_cohort` plus `samples_list` minus `pair_ids` and still
+  fail closed if a pair ID overlaps the explicit cohort samples. A static
+  test guards the shipped config/tables and guard source.
 - **Compute** — up to 4 CPUs / 4 GB per rule: `merge_bams`/`coverage`
   (samtools / bamCoverage) and their sc variants (`split_sc_bam_sinto` sinto,
   `merge_sc_bams`, `coverage_sc`) run with `threads = 4` / `4000M`; the
@@ -150,11 +156,17 @@ Derived from `main.oxoflow`:
   arrays of tables, quoted/dotted keys, inline tables, basic/literal/multiline
   strings with escapes, arrays, strict number/underscore rules, booleans and
   dates/times — and **fails closed** with a clear line/column error on
-  invalid TOML instead of silently dropping or corrupting values. It is
-  differential-tested against `tomllib` (valid and invalid matrices, plus a
-  real pre-3.11 interpreter when available) and by simulated missing
-  `tomllib` runs, so it also works on Ubuntu 20.04/22.04 system Python
-  3.8/3.10.
+  invalid TOML instead of silently dropping or corrupting values. The
+  fallback opens workflow files with `newline=""` so lone CR is rejected
+  exactly like `tomllib` (not translated by universal newlines). It is
+  differential-tested against `tomllib` (valid and invalid matrices
+  including lone-CR/CRLF cases, plus a real pre-3.11 interpreter when
+  available) and by simulated missing `tomllib` runs, so it also works on
+  Ubuntu 20.04/22.04 system Python 3.8/3.10. The same script provides
+  `--bulk-samples WORKFLOW`, which returns the explicit bulk sample names
+  and fails closed on pair/bulk overlaps, duplicate identifiers, or
+  non-enumerable discovery sources (`sample_groups_file`, `sample_pattern`,
+  `pairs_file`, `pairs_pattern`).
   `test/test_scripts.py` audits every env spec for unpinned direct
   dependencies and pip-lock mutations; `test/check_env_solve.py --offline`
   deterministically audits every pip lock's hashes and Requires-Dist closure
@@ -232,18 +244,29 @@ single-cell group names disjoint from bulk group names: `merge_sc_bams`/
 namespaces with `merge_bams`/`coverage`, so an overlapping name would make
 two rules write the same output path. The engine expands bulk `{sample}`
 rules over **every** `[[sample_groups]]` entry (not only `cohort`), so both
-sc rules guard against every bulk sample name: they take the engine-derived
-`config.samples_list` (all bulk sample-group samples plus `[[pairs]]` pair
-IDs) and subtract `config.pairs_list` (pair IDs are plot targets, never bulk
-samples), then fail before creating or removing any output when the sc group
-matches a remaining bulk name. An empty `pairs_list = ""` default in
-`[config]` keeps the guard template resolvable when no `[[pairs]]` entries
-are declared (the engine-derived value overrides it whenever pairs exist).
+sc rules parse the workflow's explicit `[[sample_groups]]` declarations with
+`export_config.py --bulk-samples` (declaring `main.oxoflow` as a rule input so
+the engine links it into external workdirs) and fail before creating or
+removing any output when the sc group matches any bulk sample name. The
+helper also fails closed if a `[[pairs]]` `pair_id` equals a bulk sample name
+(so pair IDs are never silently subtracted out of the real bulk set), if
+sample/group/pair identifiers are duplicated, or if bulk samples/pairs come
+from non-enumerable discovery sources. If the rendered shell is executed
+outside a workflow tree (no `main.oxoflow`/`scripts/export_config.py`), the
+guard falls back to the explicit `config.samples_cohort` names plus engine
+`config.samples_list` minus `config.pairs_list`, still failing closed when a
+pair ID overlaps the explicit cohort samples; pair IDs alone remain non-bulk
+and do not false-positive. An empty `pairs_list = ""` default in `[config]`
+keeps the fallback template resolvable when no `[[pairs]]` entries are
+declared (the engine-derived value overrides it whenever pairs exist; it is
+also exported verbatim by `config_export`).
 `test/test_scripts.py` asserts the static disjointness and guard source;
 `test/run_rules.py` renders and executes extra `[[sample_groups]]` entries
-(including multiple extra groups), verifies colliding bulk/sc outputs fail
-with sentinels preserved, checks pair-ID names do not false-positive, and
-mutates both guard removal and the old cohort-only check to prove the tests
+(including multiple extra groups) and pair-ID/bulk-sample overlap workflows,
+verifies colliding and ambiguous configurations fail with sentinels
+preserved, checks pair-only sc group names do not false-positive, exercises
+the extracted-shell fallback, and mutates guard removal, the old
+cohort-only check, and the old fragile subtraction guard to prove the tests
 fail when the guard is weakened.
 
 ## Source
@@ -263,11 +286,11 @@ Created 2026-08-15; this workflow may lag behind upstream releases. See
 | `plot_tracks` | `plot_tracks` | gtracks 1.12.6, pyGenomeTracks 3.8 | identical `gtracks` invocation (coordinates, `--genes`, optional `--max ymax`, `--gene-rows`/`--genes-height` = isoform count, `--x-axis`, `--width`, `--color-palette` with `#000000` default; colors passed as separate argv items, sorted groups); per-gene/region fan-out uses `[[pairs]]` `pair_id`; bigWig inputs come from `config.samples_cohort` + `config.sc_groups` (never derived `config.samples_list`, which also contains pair IDs); strict shell with stale-output clearing, missing-bigWig/annotation guards and non-empty output check; `depends_on = ["coverage"]` retained for engine 0.12 compatibility; executed with a gtracks stub in `test/run_rules.py` |
 | `ucsc_hub` | `ucsc_hub` | python3 (stdlib) | identical hub content (hub.txt, genomes.txt, trackDb.txt with hex→RGB colors, `../{group}.bw` relative symlinks) ported from the Python run block to `scripts/ucsc_hub.py`; groups = `config.samples_cohort` + `config.sc_groups`; stale symlinks for removed/missing groups are cleared on reruns; the per-group symlinks are side effects (outputs declared only for the three text files) |
 | `env_export` | `env_export_pygenometracks` / `env_export_sinto` / `env_export_igv_reports` | conda | upstream fans `{env}` over the three envs; oxo-flow cannot wildcard `[rules.environment]`, so one rule per env — identical `conda env export` shell, each rule exports its own activated env (the engine's `conda run -n <env>` wrapper + `conda env export` = the upstream semantics, verified live with conda 26.1.1). Upstream runs it in `rule all`; the port gates it on `env_export_enabled` (default off) so the default graph is unchanged — the checked-in `envs/*.yaml` serve the same reproducibility role. Shell hardened with strict mode/stale clearing/non-empty `name:` validation and executed with a conda stub in `test/run_rules.py`; DRAFT (the three real env builds not yet run) |
-| `config_export` | `config_export` | python3 (stdlib, 3.8+) | `json.dump(config)` equivalent: `scripts/export_config.py` dumps the workflow's `[config]` table; uses stdlib `tomllib` on Python 3.11+ and an embedded stdlib-only TOML 1.0-subset reader on older system pythons (no conda env needed) that fails closed on invalid TOML with line/column errors; covered by differential parity/invalid matrices against `tomllib`, a real pre-3.11 interpreter run where available, simulated-Python<3.11 runs and mutation checks |
+| `config_export` | `config_export` | python3 (stdlib, 3.8+) | `json.dump(config)` equivalent: `scripts/export_config.py` dumps the workflow's `[config]` table; uses stdlib `tomllib` on Python 3.11+ and an embedded stdlib-only TOML 1.0-subset reader on older system pythons (no conda env needed) that fails closed on invalid TOML with line/column errors and preserves lone-CR/CRLF parity (`newline=""`); also provides `--bulk-samples WORKFLOW` for the sc collision guard (explicit `[[sample_groups]]` names, fail-closed on pair/bulk overlap and duplicate identifiers); covered by differential parity/invalid matrices against `tomllib`, a real pre-3.11 interpreter run where available, simulated-Python<3.11 runs and mutation checks |
 | `annot_export` | `annot_export` | cp | identical (`cp` of the annotation CSV) |
 | `gene_list_export` | `gene_list_export` | cp | identical (`cp` of the gene list CSV) |
 | `split_sc_bam` | `split_sc_bam_sinto` + `split_sc_bam` | sinto 0.10.0 | the original single-stage rule was live-verified 2026-08-23 (tx-ubuntu, exit 0 — see the site audit): same `sinto filterbarcodes -b -c --outdir -p` command + upstream's touch-empty-bam fallback for groups absent in a sample (replaced by a header-only-BAM fallback for modern samtools). Concurrency fix (validate/lint/dry-run/debug verified on oxo-flow 0.35.1/0.36.1 and executed with sinto/samtools stubs in `test/run_rules.py`; pending live run with real sinto): upstream runs sinto once per sample and emits all group BAMs in one pass, so the port now splits the work in two stages — `split_sc_bam_sinto` (one instance per `sc_sample`) stages the input BAM under `sc_sinto/<sc_sample>/_stage/`, indexes it once, runs sinto once into `sc_sinto/<sc_sample>/`, and writes header-only BAMs for absent groups; `split_sc_bam` (one instance per `sc_sample` × `sc_group`) publishes the declared `sc_bams/<sc_sample>/<sc_group>.bam` from the read-only staging dir (copy/hardlink + `samtools quickcheck`). Fan-out still uses `[[values]]` `sc_sample` × `sc_group` (upstream derives them from metadata TSVs at load time; keep `[[values]] sc_sample`/`sc_group` in sync with `sc_bam_dir`/`sc_metadata`/`sc_groups`); upstream's `{sample}` = BAM-path md5 is replaced by readable sc ids |
-| `merge_bams` (sc variant) | `merge_sc_bams` | samtools 1.19.2 | fail-closed guard rejects an sc group that collides with any bulk sample name from all `[[sample_groups]]` entries (`config.samples_list` minus `config.pairs_list`) before touching shared outputs; live-verified 2026-08-23: upstream switches `merge_bams` inputs per wildcard (sc groups read `sc_bams/`, bulk groups the annotation BAM column); oxo-flow cannot switch inputs per wildcard, so the sc variant is a separate rule writing the same `merged_bams/` namespace, gated on `sc_enabled`. Inputs are built only from the declared `config.sc_samples` list (kept in sync with `[[values]] sc_sample`) with exact per-sample paths, never a broad `sc_bams/*/` glob, so a removed sample's stale directory is ignored; missing declared inputs fail closed |
+| `merge_bams` (sc variant) | `merge_sc_bams` | samtools 1.19.2 | fail-closed guard rejects an sc group that collides with any bulk sample name from all `[[sample_groups]]` entries, and fails closed on pair_id/bulk-sample overlap or duplicate identifiers, before touching shared outputs; reads explicit `[[sample_groups]]` via `export_config.py --bulk-samples` (`main.oxoflow` declared input) with an explicit-cohort/fallback path for extracted shells; live-verified 2026-08-23: upstream switches `merge_bams` inputs per wildcard (sc groups read `sc_bams/`, bulk groups the annotation BAM column); oxo-flow cannot switch inputs per wildcard, so the sc variant is a separate rule writing the same `merged_bams/` namespace, gated on `sc_enabled`. BAM inputs are built only from the declared `config.sc_samples` list (kept in sync with `[[values]] sc_sample`) with exact per-sample paths, never a broad `sc_bams/*/` glob, so a removed sample's stale directory is ignored; `main.oxoflow` is a declared input for the guard helper (not merged); missing declared inputs fail closed |
 | `coverage` (sc variant) | `coverage_sc` | deepTools 3.5.5 | live-verified 2026-08-23 (original single-stage sc chain): same hardened `bamCoverage` command (`-p {threads}`, strict shell, stale-output clearing, non-empty output validation) as bulk `coverage`, plus the fail-closed bulk/sc collision guard (bulk `coverage` itself has no collision guard); sc groups' bigWigs join `plot_tracks`/`ucsc_hub` via `config.samples_cohort` + `config.sc_groups` (never derived `config.samples_list`) |
 | `make_bed` | `make_bed` | awk | DRAFT: upstream projects `gene_annot_df` to `chr,start,end,name` in Python; the port uses an awk projection of `genes_annotated.tsv` (name,chr,start,end → BED4) with strict shell, stale-output clearing and BED4 shape validation; gated on `igv_report_enabled` like the rule it feeds; output asserted in `test/run_rules.py` |
 | `igv_report` | `igv_report` | igv-reports 1.14.1 | DRAFT: **temporarily deactivated upstream** (commented out of `rule all` at v2.0.5), ported as opt-in (`igv_report_enabled = true` + `-t igv_report`); same `create_report --genome --tracks --output` + the upstream `Variants`→`Genes and genomic regions` sed; track list = merged BAMs of `config.samples_cohort` + `config.sc_groups` (never pair IDs), sorted; strict shell clears stale HTML, propagates `create_report` failure, validates non-empty HTML; success/failure/rerun/mutation tested with a create_report stub; memory fixed at the upstream 8000 MB minimum (oxo-flow resources are static) |
@@ -316,13 +339,16 @@ plain+gzip and malformed BED handling, duplicate-gene/negative-start tests
 and mutations, stale-link cleanup, bulk/sc group-disjointness config guard,
 conda pin audit, pip-lock hash/Requires-Dist closure and mutation checks,
 container-directive sweep; plus `test/test_export_config_toml.py`:
-differential valid/invalid TOML matrices against `tomllib`, a real pre-3.11
-interpreter run when available, and mutation checks that reintroduce the
-former silent-drop/corruption/duplicate-overwrite/lax-underscore bugs).
-`test/run_rules.py` also renders extra `[[sample_groups]]` entries and
-executes the bulk/sc collision guard across all sample groups (pair IDs do
-not false-positive; guard removal and the old cohort-only check overwrite
-the shared sentinel and fail the suite).
+differential valid/invalid TOML matrices against `tomllib` (including
+lone-CR/CRLF CLI cases), a real pre-3.11 interpreter run when available,
+`workflow_bulk_samples`/`--bulk-samples` explicit-source and fail-closed
+overlap/duplicate tests, and mutation checks that reintroduce the former
+silent-drop/corruption/duplicate-overwrite/lax-underscore/newline-translation
+bugs). `test/run_rules.py` also renders extra `[[sample_groups]]` entries,
+multiple groups/pairs, and pair-ID==bulk-sample overlap workflows and
+executes the bulk/sc collision guard (pair-only names do not false-positive;
+guard removal, the old cohort-only guard, and the old samples_list-minus-pairs
+subtraction guard overwrite the shared sentinels and fail the suite).
 
 `test/check_env_solve.py --offline` deterministically audits every env spec:
 exact conda pins, pip `--require-hashes` requirements matching
@@ -340,8 +366,9 @@ including the gated `plot_tracks` (both pairs), `make_bed`,
 with numeric output assertions, failure injection, rerun/stale-output tests,
 sample-removal/stale-`sc_bams` and duplicate-gene mutation-sensitivity checks
 (reverting the exact `config.sc_samples` list to a broad glob, the pair/sample
-separation, the bulk/sc collision guard (removal or the old cohort-only
-check), `-p {threads}` on bamCoverage, strict
+separation, the bulk/sc collision guard (removal, the old cohort-only check,
+or the old fragile samples_list-minus-pairs subtraction guard), `-p {threads}`
+on bamCoverage, strict
 IGV shell, coverage validation or stale-link cleanup makes the suite fail). **Executed evidence here is stub/fixture-level, not a live
 run with real deepTools/gtracks/igv-reports/sinto/conda environments.**
 Expects `oxo-flow` on `PATH` (or set `OXO=/path/to/oxo-flow`); CI runs the

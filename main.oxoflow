@@ -505,13 +505,16 @@ conda = "envs/sinto.yaml"
 # switches its inputs per wildcard: sc groups read sc_bams/, bulk groups read
 # the annotation 'bam' column — oxo-flow cannot switch inputs per wildcard, so
 # the sc variant is a separate rule writing the same merged_bams/ namespace)
-# No broad input glob: inputs are built from the declared config.sc_samples
+# No broad input glob: BAM inputs are built from the declared config.sc_samples
 # list (kept in sync with [[values]] sc_sample) so removed samples' stale
 # sc_bams/<old>/ directories cannot be merged into the current group.
+# main.oxoflow is declared so the collision guard can read the explicit
+# [[sample_groups]]/[[pairs]] declarations (the engine links it into external
+# workdirs); the shell builds merge inputs only from config.sc_samples.
 [[rules]]
 name = "merge_sc_bams"
 description = "Merge the split BAMs of a single-cell group and index the merged BAM (samtools)"
-input = []
+input = ["main.oxoflow"]
 output = ["{config.result_path}/genome_tracks/merged_bams/{sc_group}.bam"]
 log = "logs/rules/merge_sc_bams_{sc_group}.log"
 when = "config.sc_enabled"
@@ -522,22 +525,59 @@ out={output[0]}
 # Fail before touching the shared output paths if an sc group collides with
 # any bulk group: merge_bams/merge_sc_bams share merged_bams/, and a collision
 # would let two rules produce (and delete) the same BAM. The engine expands
-# bulk sample rules over EVERY [[sample_groups]] entry, not only "cohort";
-# config.samples_list is the engine-derived sorted union of all bulk sample
-# names (any [[sample_groups]]/sample_pattern entries) plus [[pairs]] pair
-# IDs. Subtract config.pairs_list (plot targets, never bulk samples) to get
-# the bulk sample names.
-all_samples="{config.samples_list}"
-pair_ids="{config.pairs_list}"
+# bulk sample rules over EVERY [[sample_groups]] entry, not only "cohort".
+# Parse the explicit [[sample_groups]] source lists from the workflow file via
+# export_config.py --bulk-samples; that helper also fails closed when a
+# [[pairs]] pair_id collides with a bulk sample name or duplicate/ambiguous
+# identifiers exist. Fallback for an extracted shell outside a workflow tree:
+# explicit cohort names plus samples_list minus pair_ids, failing closed if a
+# pair ID overlaps the explicit cohort samples.
 bulk_groups=""
-IFS=',' read -r -a _all_names <<< "$all_samples"
-for _name in "${_all_names[@]}"; do
-  [ -n "$_name" ] || continue
-  if [[ ",$pair_ids," == *",$_name,"* ]]; then continue; fi
-  bulk_groups="${bulk_groups:+$bulk_groups,}$_name"
-done
+if [ -f main.oxoflow ] && [ -f scripts/export_config.py ]; then
+  if ! bulk_groups=$(python3 scripts/export_config.py --bulk-samples main.oxoflow); then
+    echo "ERROR: cannot validate bulk sample groups from main.oxoflow; refusing to touch shared outputs" >&2
+    exit 1
+  fi
+elif [ -f main.oxoflow ] || [ -f scripts/export_config.py ]; then
+  echo "ERROR: main.oxoflow and scripts/export_config.py are both required to validate bulk sample groups; refusing to touch shared outputs" >&2
+  exit 1
+else
+  all_samples="{config.samples_list}"
+  pair_ids="{config.pairs_list}"
+  IFS=',' read -r -a _all_names <<< "$all_samples"
+  IFS=',' read -r -a _pair_names <<< "$pair_ids"
+  IFS=',' read -r -a _cohort_names <<< "{config.samples_cohort}"
+  for _p in "${_pair_names[@]}"; do
+    [ -n "$_p" ] || continue
+    for _c in "${_cohort_names[@]}"; do
+      [ -n "$_c" ] || continue
+      if [[ "$_p" == "$_c" ]]; then
+        echo "ERROR: pair_id $_p collides with a bulk sample name in config.samples_cohort; keep pair IDs disjoint from bulk samples" >&2
+        exit 1
+      fi
+    done
+  done
+  for _c in "${_cohort_names[@]}"; do
+    [ -n "$_c" ] || continue
+    if [[ ",$bulk_groups," != *",$_c,"* ]]; then
+      bulk_groups="${bulk_groups:+$bulk_groups,}$_c"
+    fi
+  done
+  for _name in "${_all_names[@]}"; do
+    [ -n "$_name" ] || continue
+    _is_pair=0
+    for _p in "${_pair_names[@]}"; do
+      [ -n "$_p" ] || continue
+      if [[ "$_p" == "$_name" ]]; then _is_pair=1; break; fi
+    done
+    [ "$_is_pair" -eq 0 ] || continue
+    if [[ ",$bulk_groups," != *",$_name,"* ]]; then
+      bulk_groups="${bulk_groups:+$bulk_groups,}$_name"
+    fi
+  done
+fi
 case ",$bulk_groups," in
-  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_list ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in [[sample_groups]] ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
 esac
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files
@@ -578,7 +618,7 @@ conda = "envs/pygenometracks.yaml"
 [[rules]]
 name = "coverage_sc"
 description = "Generate a bigWig coverage file per single-cell group (deepTools bamCoverage)"
-input = ["{config.result_path}/genome_tracks/merged_bams/{sc_group}.bam"]
+input = ["{config.result_path}/genome_tracks/merged_bams/{sc_group}.bam", "main.oxoflow"]
 output = ["{config.result_path}/genome_tracks/bigWigs/{sc_group}.bw"]
 log = "logs/rules/coverage_sc_{sc_group}.log"
 when = "config.sc_enabled"
@@ -589,20 +629,59 @@ out={output[0]}
 log="$out.log"
 # Same shared-namespace guard as merge_sc_bams (bigWigs/ is shared with the
 # bulk coverage rule, which expands over every [[sample_groups]] entry);
-# fail before deleting a bulk bigWig on a name collision. config.samples_list
-# is the engine-derived union of all bulk sample names plus [[pairs]] pair
-# IDs; subtract config.pairs_list to recover the bulk sample names.
-all_samples="{config.samples_list}"
-pair_ids="{config.pairs_list}"
+# fail before deleting a bulk bigWig on a name collision. Parse the explicit
+# [[sample_groups]] source lists from the workflow file via export_config.py
+# --bulk-samples; that helper also fails closed when a [[pairs]] pair_id
+# collides with a bulk sample name or duplicate/ambiguous identifiers exist.
+# Fallback for an extracted shell outside a workflow tree: explicit cohort
+# names plus samples_list minus pair_ids, failing closed if a pair ID overlaps
+# the explicit cohort samples.
 bulk_groups=""
-IFS=',' read -r -a _all_names <<< "$all_samples"
-for _name in "${_all_names[@]}"; do
-  [ -n "$_name" ] || continue
-  if [[ ",$pair_ids," == *",$_name,"* ]]; then continue; fi
-  bulk_groups="${bulk_groups:+$bulk_groups,}$_name"
-done
+if [ -f main.oxoflow ] && [ -f scripts/export_config.py ]; then
+  if ! bulk_groups=$(python3 scripts/export_config.py --bulk-samples main.oxoflow); then
+    echo "ERROR: cannot validate bulk sample groups from main.oxoflow; refusing to touch shared outputs" >&2
+    exit 1
+  fi
+elif [ -f main.oxoflow ] || [ -f scripts/export_config.py ]; then
+  echo "ERROR: main.oxoflow and scripts/export_config.py are both required to validate bulk sample groups; refusing to touch shared outputs" >&2
+  exit 1
+else
+  all_samples="{config.samples_list}"
+  pair_ids="{config.pairs_list}"
+  IFS=',' read -r -a _all_names <<< "$all_samples"
+  IFS=',' read -r -a _pair_names <<< "$pair_ids"
+  IFS=',' read -r -a _cohort_names <<< "{config.samples_cohort}"
+  for _p in "${_pair_names[@]}"; do
+    [ -n "$_p" ] || continue
+    for _c in "${_cohort_names[@]}"; do
+      [ -n "$_c" ] || continue
+      if [[ "$_p" == "$_c" ]]; then
+        echo "ERROR: pair_id $_p collides with a bulk sample name in config.samples_cohort; keep pair IDs disjoint from bulk samples" >&2
+        exit 1
+      fi
+    done
+  done
+  for _c in "${_cohort_names[@]}"; do
+    [ -n "$_c" ] || continue
+    if [[ ",$bulk_groups," != *",$_c,"* ]]; then
+      bulk_groups="${bulk_groups:+$bulk_groups,}$_c"
+    fi
+  done
+  for _name in "${_all_names[@]}"; do
+    [ -n "$_name" ] || continue
+    _is_pair=0
+    for _p in "${_pair_names[@]}"; do
+      [ -n "$_p" ] || continue
+      if [[ "$_p" == "$_name" ]]; then _is_pair=1; break; fi
+    done
+    [ "$_is_pair" -eq 0 ] || continue
+    if [[ ",$bulk_groups," != *",$_name,"* ]]; then
+      bulk_groups="${bulk_groups:+$bulk_groups,}$_name"
+    fi
+  done
+fi
 case ",$bulk_groups," in
-  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in config.samples_list ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
+  *",{sc_group},"*) echo "ERROR: single-cell group {sc_group} collides with a bulk group in [[sample_groups]] ($bulk_groups); keep sc and bulk group names disjoint" >&2; exit 1 ;;
 esac
 mkdir -p "${out%/*}"
 # clear stale outputs so a failed re-run can never hide behind old files

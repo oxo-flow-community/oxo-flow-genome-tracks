@@ -237,8 +237,10 @@ echo "==> debug: sc rules guard against bulk group-name collisions before deleti
 for r in merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
          coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"' || { echo "$r missing engine samples_list guard source"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'pair_ids="Tmem26,chr1-1000-2000"' || { echo "$r missing engine pairs_list guard subtraction"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'python3 scripts/export_config.py --bulk-samples main.oxoflow' || { echo "$r missing explicit [[sample_groups]] guard helper"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'pair_id $_p collides with a bulk sample name' || { echo "$r missing pair/bulk overlap fail-closed guard"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"' || { echo "$r missing fallback samples_list guard source"; exit 1; }
+  printf '%s\n' "$block" | grep -Fq 'pair_ids="Tmem26,chr1-1000-2000"' || { echo "$r missing fallback pairs_list guard source"; exit 1; }
   printf '%s\n' "$block" | grep -Fq 'collides with a bulk group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
   guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a bulk group' | cut -d: -f1)
   rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
