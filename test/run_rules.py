@@ -279,6 +279,15 @@ def strip_bulk_guard(shell):
     return shell[:start] + shell[end:], shell[start:end]
 
 
+def strip_sc_pair_guard(shell, sc_group):
+    """Remove the top sc_group/pair-ID guard block (mutation helper)."""
+    start = shell.index('case ",$pair_ids," in\n')
+    end = shell.index("esac\n", start) + len("esac\n")
+    block = shell[start:end]
+    assert '*",%s,"*' % sc_group in block, block
+    return shell[:start] + shell[end:], block
+
+
 def old_cohort_only_guard(sc_group, bulk="untreated,treated"):
     return (
         'bulk_groups="%s"\n'
@@ -821,8 +830,10 @@ def main():
                 inst + " old cohort-only guard unexpectedly failed: " + p_old.stderr)
             assert target.read_bytes() != sentinel, (
                 inst + ": old cohort-only guard missed the extra-group collision")
-        # Pair IDs in config.samples_list (from [[pairs]]) are plot targets,
-        # not bulk samples: an sc group named after a pair must pass the guard.
+        # Pair IDs in config.samples_list are plot targets, not sc groups:
+        # a workflow/run whose sc_group equals a pair ID must fail closed in
+        # targeted sc runs before touching seeded sentinels (previously the
+        # sc-side guard missed this and overwrote Tmem26.bam).
         pair_text = wf_src.replace(
             'sc_groups = "g1,g2"', 'sc_groups = "Tmem26,g2"')
         pair_text = pair_text.replace(
@@ -834,18 +845,56 @@ def main():
         assert pair_proc.returncode == 0, (pair_proc.stdout + pair_proc.stderr)[-2000:]
         pair_debug = pair_proc.stdout + pair_proc.stderr
         pair_shells = parse_debug(pair_debug)
-        for sample in ("sc1", "sc2"):
-            side = (scratch / "results/genome_tracks/sc_bams" / sample
-                    / "Tmem26.bam")
-            side.parent.mkdir(parents=True, exist_ok=True)
-            side.write_text("SINTO_BAM Tmem26 {}\n".format(sample))
-        h.run_shell("merge_sc_bams_sc_group_Tmem26",
-                    shell=pair_shells["merge_sc_bams_sc_group_Tmem26"])
-        h.check_file("results/genome_tracks/merged_bams/Tmem26.bam")
-        h.run_shell("coverage_sc_sc_group_Tmem26",
-                    shell=pair_shells["coverage_sc_sc_group_Tmem26"])
-        tmem_bw = h.check_file("results/genome_tracks/bigWigs/Tmem26.bw")
-        assert tmem_bw.read_bytes()[:4] == b"\x26\xfc\x8f\x88"
+        pair_dir = make_run_dir(scratch, "pair_group_run", pair_text)
+        seed_sc_inputs(pair_dir, ("Tmem26",))
+        tmem_bam = pair_dir / "results/genome_tracks/merged_bams/Tmem26.bam"
+        tmem_bai = pair_dir / "results/genome_tracks/merged_bams/Tmem26.bam.bai"
+        tmem_bw = pair_dir / "results/genome_tracks/bigWigs/Tmem26.bw"
+        tmem_bam.parent.mkdir(parents=True, exist_ok=True)
+        tmem_bw.parent.mkdir(parents=True, exist_ok=True)
+        tmem_bam.write_bytes(b"PAIR_GROUP_BAM_SENTINEL")
+        tmem_bai.write_bytes(b"PAIR_GROUP_BAI_SENTINEL")
+        tmem_bw.write_bytes(b"PAIR_GROUP_BW_SENTINEL")
+        for rule, target, sentinel in (
+                ("merge_sc_bams_sc_group_Tmem26", tmem_bam,
+                 b"PAIR_GROUP_BAM_SENTINEL"),
+                ("coverage_sc_sc_group_Tmem26", tmem_bw,
+                 b"PAIR_GROUP_BW_SENTINEL")):
+            p = h.run_shell(rule, shell=pair_shells[rule], expect=None,
+                            cwd=pair_dir)
+            assert p.returncode != 0 and "configured pair ID" in p.stderr, (
+                rule, p.stderr)
+            assert target.read_bytes() == sentinel, (
+                rule + ": sc_group/pair-ID guard must run before deletion")
+        assert tmem_bai.read_bytes() == b"PAIR_GROUP_BAI_SENTINEL"
+        helper_proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/export_config.py"),
+             "--sc-group-names", str(pair_wf)],
+            capture_output=True, text=True)
+        assert helper_proc.returncode != 0 and (
+            "collides with a [[pairs]] pair_id" in helper_proc.stderr), (
+            helper_proc.stdout, helper_proc.stderr)
+        # Extracted-shell fallback (no workflow files) also rejects an
+        # sc_group equal to a pair ID before deleting seeded outputs.
+        pair_iso = make_run_dir(scratch, "pair_group_isolated")
+        iso_tmem = pair_iso / "results/genome_tracks/merged_bams/Tmem26.bam"
+        iso_tmem.parent.mkdir(parents=True, exist_ok=True)
+        iso_tmem.write_bytes(b"ISO_PAIR_GROUP_SENTINEL")
+        p = h.run_shell("merge_sc_bams_sc_group_Tmem26",
+                        shell=pair_shells["merge_sc_bams_sc_group_Tmem26"],
+                        expect=None, cwd=pair_iso)
+        assert p.returncode != 0 and "configured pair ID" in p.stderr, p.stderr
+        assert iso_tmem.read_bytes() == b"ISO_PAIR_GROUP_SENTINEL"
+        # Mutation: removing the sc_group/pair-ID guard lets targeted
+        # merge_sc_bams overwrite the seeded pair sentinel.
+        pair_mut, _ = strip_sc_pair_guard(
+            pair_shells["merge_sc_bams_sc_group_Tmem26"], "Tmem26")
+        tmem_bam.write_bytes(b"PAIR_GROUP_BAM_SENTINEL")
+        p_mut = h.run_shell("merge_sc_bams_sc_group_Tmem26",
+                            shell=pair_mut, expect=None, cwd=pair_dir)
+        assert p_mut.returncode == 0, p_mut.stderr
+        assert tmem_bam.read_bytes() != b"PAIR_GROUP_BAM_SENTINEL"
+        tmem_bam.write_bytes(b"PAIR_GROUP_BAM_SENTINEL")
 
         # Pair ID colliding with a bulk sample (valid engine workflow;
         # validate/lint rc=0): the guard must fail closed instead of
@@ -894,8 +943,11 @@ def main():
                 sentinel = b"G1_SENTINEL"
             p = h.run_shell(rule, shell=overlap_shells[rule], expect=None,
                             cwd=overlap_dir)
-            assert p.returncode != 0 and "pair_id" in p.stderr and (
-                "collides with a bulk sample name" in p.stderr), (rule, p.stderr)
+            assert p.returncode != 0 and (
+                "configured pair ID" in p.stderr
+                or ("pair_id" in p.stderr
+                    and "collides with a bulk sample name" in p.stderr)), (
+                rule, p.stderr)
             assert target.read_bytes() == sentinel, (
                 rule + ": pair/bulk collision guard must run before deletion")
         # Extracted-shell fallback (no main.oxoflow/scripts) also fails closed
@@ -915,21 +967,24 @@ def main():
                  b"ISO_BW_SENTINEL")):
             p = h.run_shell(rule, shell=overlap_shells[rule], expect=None,
                             cwd=isolated_dir)
-            assert p.returncode != 0 and "pair_id" in p.stderr and (
-                "collides with a bulk sample name" in p.stderr), (rule, p.stderr)
+            assert p.returncode != 0 and "configured pair ID" in p.stderr, (
+                rule, p.stderr)
             assert target.read_bytes() == sentinel, rule
-        # Mutations: removing the guard or restoring the previous fragile
-        # samples_list-minus-pairs_list subtraction lets the overlap overwrite
-        # the shared sentinels.
-        no_guard_ov, ov_block = strip_bulk_guard(
-            overlap_shells["merge_sc_bams_sc_group_treated"])
+        # Mutations: removing both the sc_group/pair-ID guard and the bulk
+        # guard, or restoring the previous fragile samples_list-minus-
+        # pairs_list subtraction, lets the overlap overwrite the sentinels.
+        no_pair_ov, _ = strip_sc_pair_guard(
+            overlap_shells["merge_sc_bams_sc_group_treated"], "treated")
+        no_guard_ov, ov_block = strip_bulk_guard(no_pair_ov)
         assert "collides with a bulk group" in ov_block
         ov_bam.write_bytes(b"BULK_TREATED_BAM_SENTINEL")
         p_mut = h.run_shell("merge_sc_bams_sc_group_treated",
                             shell=no_guard_ov, expect=None, cwd=overlap_dir)
         assert p_mut.returncode == 0, p_mut.stderr
         assert ov_bam.read_bytes() != b"BULK_TREATED_BAM_SENTINEL"
-        old_ov = overlap_shells["merge_sc_bams_sc_group_treated"].replace(
+        no_pair_old, _ = strip_sc_pair_guard(
+            overlap_shells["merge_sc_bams_sc_group_treated"], "treated")
+        old_ov = no_pair_old.replace(
             ov_block, old_subtraction_guard(
                 overlap_shells["merge_sc_bams_sc_group_treated"], "treated"), 1)
         ov_bam.write_bytes(b"BULK_TREATED_BAM_SENTINEL")
@@ -937,9 +992,10 @@ def main():
                             shell=old_ov, expect=None, cwd=overlap_dir)
         assert p_old.returncode == 0, p_old.stderr
         assert ov_bam.read_bytes() != b"BULK_TREATED_BAM_SENTINEL"
-        _, cov_block = strip_bulk_guard(
-            overlap_shells["coverage_sc_sc_group_treated"])
-        old_cov = overlap_shells["coverage_sc_sc_group_treated"].replace(
+        no_pair_cov, _ = strip_sc_pair_guard(
+            overlap_shells["coverage_sc_sc_group_treated"], "treated")
+        _, cov_block = strip_bulk_guard(no_pair_cov)
+        old_cov = no_pair_cov.replace(
             cov_block, old_subtraction_guard(
                 overlap_shells["coverage_sc_sc_group_treated"], "treated"), 1)
         ov_bw.write_bytes(b"BULK_TREATED_BW_SENTINEL")
@@ -1094,6 +1150,28 @@ def main():
             assert p.returncode != 0 and "overlap" in p.stderr, (rule, p.stderr)
             assert amb_bam.read_bytes() == b"AMB_BAM_SENTINEL", rule
             assert amb_bw.read_bytes() == b"AMB_BW_SENTINEL", rule
+        # Runtime +@sheet adding ALL declared pair IDs renders the same name
+        # set as the baseline union (review round-4 residual bypass); it must
+        # fail closed through the overlap check, never take a set shortcut.
+        rt_allpair_dir = make_run_dir(scratch, "runtime_allpairs", wf_src)
+        seed_sc_inputs(rt_allpair_dir, ("g1",))
+        ap_bam = rt_allpair_dir / "results/genome_tracks/merged_bams/g1.bam"
+        ap_bw = rt_allpair_dir / "results/genome_tracks/bigWigs/g1.bw"
+        ap_bam.parent.mkdir(parents=True, exist_ok=True)
+        ap_bw.parent.mkdir(parents=True, exist_ok=True)
+        ap_bam.write_bytes(b"AP_BAM_SENTINEL")
+        ap_bw.write_bytes(b"AP_BW_SENTINEL")
+        for rule in ("merge_sc_bams_sc_group_g1",
+                     "coverage_sc_sc_group_g1"):
+            ap_shell = with_runtime(
+                shells[rule], "untreated,treated,Tmem26,chr1-1000-2000",
+                static_pairs)
+            p = h.run_shell(rule, shell=ap_shell, expect=None,
+                            cwd=rt_allpair_dir)
+            assert p.returncode != 0 and "overlap" in p.stderr and (
+                "cannot distinguish" in p.stderr), (rule, p.stderr)
+            assert ap_bam.read_bytes() == b"AP_BAM_SENTINEL", rule
+            assert ap_bw.read_bytes() == b"AP_BW_SENTINEL", rule
         # Extracted-shell fallback with runtime +@sheet adds g1 with no
         # workflow files: fallback uses rendered lists and catches g1.
         rt_fb_dir = make_run_dir(scratch, "runtime_fallback_g1")
@@ -1109,6 +1187,23 @@ def main():
         assert p.returncode != 0 and "collides with a bulk group" in p.stderr, (
             p.stderr)
         assert fb_sentinel.read_bytes() == b"FB_RT_SENTINEL"
+        # Extracted-shell fallback all-pair sheets (both orders) render the
+        # baseline name set and must fail closed as runtime overlap.
+        for label, order in (
+                ("sheet-order", "untreated,treated,Tmem26,chr1-1000-2000"),
+                ("decl-order", "untreated,treated,chr1-1000-2000,Tmem26")):
+            fb_ap = make_run_dir(scratch, "runtime_fallback_allpairs_" + label)
+            seed_sc_inputs(fb_ap, ("g1",))
+            fb_ap_bam = fb_ap / "results/genome_tracks/merged_bams/g1.bam"
+            fb_ap_bam.parent.mkdir(parents=True, exist_ok=True)
+            fb_ap_bam.write_bytes(b"FB_AP_SENTINEL")
+            fb_ap_shell = with_runtime(
+                shells["merge_sc_bams_sc_group_g1"], order, static_pairs)
+            p = h.run_shell("merge_sc_bams_sc_group_g1", shell=fb_ap_shell,
+                            expect=None, cwd=fb_ap)
+            assert p.returncode != 0 and "overlap" in p.stderr, (
+                label, p.stderr)
+            assert fb_ap_bam.read_bytes() == b"FB_AP_SENTINEL", label
         # Mutation: old static-only helper call ignores runtime samples_list
         # and lets the runtime-added g1 collision overwrite the sentinel.
         rt_mut_dir = make_run_dir(scratch, "runtime_mutation_run", wf_src)

@@ -377,8 +377,18 @@ def test_full_run_runtime_sheet_collision_and_normal_override():
             assert pth.is_file() and pth.stat().st_size > 0, (rel, pth)
 
 
+def _strip_validation_dependency(text):
+    return text.replace(
+        'depends_on = ["validate_bulk_samples"]\n', "").replace(
+        'depends_on = ["split_sc_bam", "validate_bulk_samples"]',
+        'depends_on = ["split_sc_bam"]').replace(
+        'depends_on = ["merge_sc_bams", "validate_bulk_samples"]',
+        'depends_on = ["merge_sc_bams"]')
+
+
 def test_bulk_guard_mutation_detected():
     def mutate(text):
+        text = _strip_validation_dependency(text)
         return text.replace(
             "python3 scripts/export_config.py --sc-group-names main.oxoflow",
             "python3 -c 'print(\"\")'")
@@ -406,6 +416,7 @@ def test_bulk_guard_mutation_detected():
 
 def test_runtime_guard_mutation_old_static_helper_detected():
     def mutate(text):
+        text = _strip_validation_dependency(text)
         return text.replace(
             'python3 scripts/export_config.py --runtime-bulk-samples '
             'main.oxoflow "$all_samples" "$pair_ids"',
@@ -430,6 +441,123 @@ def test_runtime_guard_mutation_old_static_helper_detected():
         assert bam.read_bytes().startswith(b"BAMSTUB\n")
 
 
+def _seed_pair_sentinels(wd, names):
+    seeded = []
+    for name in names:
+        bam = wd / "results/genome_tracks/merged_bams/{}.bam".format(name)
+        bai = wd / "results/genome_tracks/merged_bams/{}.bam.bai".format(name)
+        bw = wd / "results/genome_tracks/bigWigs/{}.bw".format(name)
+        bam.parent.mkdir(parents=True, exist_ok=True)
+        bw.parent.mkdir(parents=True, exist_ok=True)
+        bam.write_bytes(("PAIR_BAM_SENTINEL_" + name).encode())
+        bai.write_bytes(("PAIR_BAI_SENTINEL_" + name).encode())
+        bw.write_bytes(("PAIR_BW_SENTINEL_" + name).encode())
+        seeded.extend([
+            (bam, ("PAIR_BAM_SENTINEL_" + name).encode()),
+            (bai, ("PAIR_BAI_SENTINEL_" + name).encode()),
+            (bw, ("PAIR_BW_SENTINEL_" + name).encode())])
+    return seeded
+
+
+def test_runtime_all_pair_sheet_fails_closed():
+    pair_ids = ("Tmem26", "chr1-1000-2000")
+    orders = (
+        ("sheet-order", "Tmem26,chr1-1000-2000"),
+        ("decl-order", "chr1-1000-2000,Tmem26"),
+    )
+    for label, order in orders:
+        for target in (None, "merge_sc_bams", "coverage_sc"):
+            with scenario_base("gt-allpairs-" + label[:4] + "-") as td:
+                base = Path(td)
+                wf_dir, main = make_workflow_copy(base)
+                for pair_id in pair_ids:
+                    extra = wf_dir / "test/fixtures/bams" / pair_id
+                    extra.mkdir(parents=True)
+                    (extra / "extra.bam").write_bytes(b"PAIR_BAM_FIXTURE")
+                bindir = make_stubs(base)
+                sheet = write_sheet(
+                    base, "sheet_allpairs.tsv",
+                    ("name\tsamples\nextra\t" + order + "\n").encode())
+                wd = base / "wd"
+                wd.mkdir()
+                seeded = _seed_pair_sentinels(wd, pair_ids)
+                p = run_engine(base, wf_dir, main, target,
+                               ["--samples=+@" + str(sheet)], bindir, wd)
+                out = p.stdout + p.stderr
+                assert p.returncode != 0, (
+                    "{} / {} accepted all-pair sheet:\n{}".format(
+                        label, target, out[-2500:]))
+                assert "configured pair ID" in out, (label, target, out[-1500:])
+                assert ("overlap" in out
+                        or "cannot distinguish" in out), (
+                    label, target, out[-1500:])
+                for path, content in seeded:
+                    _assert_sentinel_preserved(
+                        path, content, "{}/{}".format(label, target))
+    # With no pre-existing pair outputs, a full run must not create any
+    # pair-ID bulk BAM/bigWig (or engine-failed artifact) at all.
+    with scenario_base("gt-allpairs-nofiles-") as td:
+        base = Path(td)
+        wf_dir, main = make_workflow_copy(base)
+        for pair_id in pair_ids:
+            extra = wf_dir / "test/fixtures/bams" / pair_id
+            extra.mkdir(parents=True)
+            (extra / "extra.bam").write_bytes(b"PAIR_BAM_FIXTURE")
+        bindir = make_stubs(base)
+        sheet = write_sheet(
+            base, "sheet_allpairs.tsv",
+            b"name\tsamples\nextra\tTmem26,chr1-1000-2000\n")
+        wd = base / "wd"
+        wd.mkdir()
+        p = run_engine(base, wf_dir, main, None,
+                       ["--samples=+@" + str(sheet)], bindir, wd)
+        out = p.stdout + p.stderr
+        assert p.returncode != 0, out[-2500:]
+        assert "configured pair ID" in out, out[-1500:]
+        for pair_id in pair_ids:
+            for rel in (
+                    "results/genome_tracks/merged_bams/{}.bam".format(pair_id),
+                    "results/genome_tracks/bigWigs/{}.bw".format(pair_id)):
+                path = wd / rel
+                assert not path.exists(), rel
+                assert not path.with_name(path.name + ".oxo-failed").exists(), rel
+
+
+def test_targeted_sc_pair_group_overwrite_fails_closed():
+    def mutate_workflow(text):
+        text = text.replace(
+            'sc_groups = "g1,g2"', 'sc_groups = "Tmem26,g2"')
+        return text.replace(
+            'values = ["g1", "g2"]', 'values = ["Tmem26", "g2"]')
+
+    for strip_validation in (False, True):
+        for target in ("merge_sc_bams", "coverage_sc"):
+            def mutate(text, strip=strip_validation):
+                text = mutate_workflow(text)
+                return (_strip_validation_dependency(text)
+                        if strip else text)
+            with scenario_base("gt-sc-pairgroup-") as td:
+                base = Path(td)
+                wf_dir, main = make_workflow_copy(base, mutate)
+                bindir = make_stubs(base)
+                wd = base / "wd"
+                wd.mkdir()
+                seeded = _seed_pair_sentinels(wd, ("Tmem26",))
+                p = run_engine(base, wf_dir, main, target, [], bindir, wd)
+                out = p.stdout + p.stderr
+                assert p.returncode != 0, (
+                    "targeted {} accepted sc_group==pair ID (validation "
+                    "stripped={}):\n{}".format(
+                        target, strip_validation, out[-2500:]))
+                assert ("configured pair ID" in out
+                        or "collides with a [[pairs]] pair_id" in out), (
+                    target, strip_validation, out[-1500:])
+                for path, content in seeded:
+                    _assert_sentinel_preserved(
+                        path, content,
+                        "sc-pairgroup/{}/{}".format(target, strip_validation))
+
+
 def test_plan_instances_unchanged_without_runtime_overrides():
     with scenario_base("gt-plan-") as td:
         base = Path(td)
@@ -442,13 +570,16 @@ def test_plan_instances_unchanged_without_runtime_overrides():
             capture_output=True, text=True, env=env, cwd=str(wf_dir))
         out = p.stdout + p.stderr
         assert p.returncode == 0, out[-2000:]
-        for inst in ("merge_bams_cohort_untreated", "merge_bams_cohort_treated",
+        for inst in ("validate_bulk_samples_cohort_untreated",
+                     "validate_bulk_samples_cohort_treated",
+                     "merge_bams_cohort_untreated", "merge_bams_cohort_treated",
                      "coverage_cohort_untreated", "coverage_cohort_treated",
                      "merge_sc_bams_sc_group_g1", "coverage_sc_sc_group_g1",
                      "plot_tracks_Tmem26", "ucsc_hub", "config_export",
                      "annotate_genes"):
             assert inst in out, inst
         assert "merge_bams_extra" not in out
+        assert "validate_bulk_samples_extra" not in out
 
 
 def main():
@@ -462,6 +593,8 @@ def main():
         test_full_run_runtime_sheet_collision_and_normal_override,
         test_bulk_guard_mutation_detected,
         test_runtime_guard_mutation_old_static_helper_detected,
+        test_runtime_all_pair_sheet_fails_closed,
+        test_targeted_sc_pair_group_overwrite_fails_closed,
         test_plan_instances_unchanged_without_runtime_overrides,
     ]
     for test in tests:

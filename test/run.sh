@@ -162,6 +162,8 @@ for inst in merge_bams_cohort_untreated merge_bams_cohort_treated \
             split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
             split_sc_bam_sc_sample_sc1_sc_group_g1 split_sc_bam_sc_sample_sc1_sc_group_g2 \
             split_sc_bam_sc_sample_sc2_sc_group_g1 split_sc_bam_sc_sample_sc2_sc_group_g2 \
+            validate_bulk_samples_cohort_untreated \
+            validate_bulk_samples_cohort_treated \
             merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
             coverage_sc_sc_group_g1 coverage_sc_sc_group_g2 \
             annotate_genes annot_export gene_list_export config_export \
@@ -175,32 +177,32 @@ sinto_hits=$(grep -c '^sinto filterbarcodes ' "$TMPOXO/debug.txt" || true)
 [ "$sinto_hits" -eq 2 ] || { echo "expected 2 sinto invocations (one per sc_sample), found $sinto_hits"; exit 1; }
 for s in sc1 sc2; do
   block=$(rule_block "split_sc_bam_sinto_sc_sample_$s" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq "outdir=results/genome_tracks/sc_sinto/$s/" || { echo "staging $s missing per-sample outdir"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'sinto filterbarcodes' || { echo "staging $s missing sinto"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'samtools index "$outdir/_stage/input.bam"' || { echo "staging $s does not index its staged input once"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'samtools view -H "$outdir/_stage/input.bam" | samtools view -b -o "$file" -' || { echo "staging $s missing header-only placeholder"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq '[ -n "$groups" ]' || { echo "staging $s missing empty sc_groups guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null "outdir=results/genome_tracks/sc_sinto/$s/" || { echo "staging $s missing per-sample outdir"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'sinto filterbarcodes' || { echo "staging $s missing sinto"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'samtools index "$outdir/_stage/input.bam"' || { echo "staging $s does not index its staged input once"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'samtools view -H "$outdir/_stage/input.bam" | samtools view -b -o "$file" -' || { echo "staging $s missing header-only placeholder"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null '[ -n "$groups" ]' || { echo "staging $s missing empty sc_groups guard"; exit 1; }
 done
 for pair in sc1_g1 sc1_g2 sc2_g1 sc2_g2; do
   sample=${pair%%_*}
   group=${pair##*_}
   inst="split_sc_bam_sc_sample_${sample}_sc_group_${group}"
   block=$(rule_block "$inst" "$TMPOXO/debug.txt")
-  if printf '%s\n' "$block" | grep -Fq 'sinto filterbarcodes'; then echo "$inst still runs sinto"; exit 1; fi
-  if printf '%s\n' "$block" | grep -Fq 'samtools index'; then echo "$inst still indexes the input BAM"; exit 1; fi
-  printf '%s\n' "$block" | grep -Fq "Outputs: [\"results/genome_tracks/sc_bams/$sample/$group.bam\"]" || { echo "$inst output contract changed"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq "stage=results/genome_tracks/sc_sinto/$sample/" || { echo "$inst does not read its sample staging dir"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'samtools quickcheck "$out"' || { echo "$inst does not validate its published BAM"; exit 1; }
+  if printf '%s\n' "$block" | grep -F >/dev/null 'sinto filterbarcodes'; then echo "$inst still runs sinto"; exit 1; fi
+  if printf '%s\n' "$block" | grep -F >/dev/null 'samtools index'; then echo "$inst still indexes the input BAM"; exit 1; fi
+  printf '%s\n' "$block" | grep -F >/dev/null "Outputs: [\"results/genome_tracks/sc_bams/$sample/$group.bam\"]" || { echo "$inst output contract changed"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null "stage=results/genome_tracks/sc_sinto/$sample/" || { echo "$inst does not read its sample staging dir"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'samtools quickcheck "$out"' || { echo "$inst does not validate its published BAM"; exit 1; }
 done
-if grep -Fq 'samtools index test/fixtures/sc_bams' "$TMPOXO/debug.txt"; then
+if grep -F >/dev/null 'samtools index test/fixtures/sc_bams' "$TMPOXO/debug.txt"; then
   echo "input fixture BAM indexed in place"; exit 1
 fi
 for grp in g1 g2; do
   block=$(rule_block "merge_sc_bams_sc_group_$grp" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq 'samples="sc1,sc2"' || { echo "merge_sc_bams $grp sample list contract changed"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq "bam=\"results/genome_tracks/sc_bams/\$s/$grp.bam\"" || { echo "merge_sc_bams $grp does not build exact sc_samples paths"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'samtools merge -@ 4 "$out" "${bamlist[@]}"' || { echo "merge_sc_bams $grp merge invocation changed"; exit 1; }
-  if printf '%s\n' "$block" | grep -Fq 'sc_bams/*/'; then
+  printf '%s\n' "$block" | grep -F >/dev/null 'samples="sc1,sc2"' || { echo "merge_sc_bams $grp sample list contract changed"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null "bam=\"results/genome_tracks/sc_bams/\$s/$grp.bam\"" || { echo "merge_sc_bams $grp does not build exact sc_samples paths"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'samtools merge -@ 4 "$out" "${bamlist[@]}"' || { echo "merge_sc_bams $grp merge invocation changed"; exit 1; }
+  if printf '%s\n' "$block" | grep -F >/dev/null 'sc_bams/*/'; then
     echo "merge_sc_bams $grp still scans a broad sc_bams glob"; exit 1
   fi
 done
@@ -211,7 +213,7 @@ for r in merge_bams_cohort_untreated merge_bams_cohort_treated \
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
   for pat in 'set -euo pipefail' 'rm -f "$out" "$out.bai"' 'samtools quickcheck "$out"' \
              'samtools index -@ 4 -b "$out"' '[ -s "$out.bai" ]'; do
-    printf '%s\n' "$block" | grep -Fq "$pat" || { echo "$r missing strict shell step: $pat"; exit 1; }
+    printf '%s\n' "$block" | grep -F >/dev/null "$pat" || { echo "$r missing strict shell step: $pat"; exit 1; }
   done
 done
 
@@ -221,77 +223,93 @@ for r in coverage_cohort_untreated coverage_cohort_treated \
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
   for pat in 'set -euo pipefail' 'rm -f "$out" "$log"' \
              'if ! bamCoverage --bam' '[ -s "$out" ]'; do
-    printf '%s\n' "$block" | grep -Fq "$pat" || { echo "$r missing fail-closed step: $pat"; exit 1; }
+    printf '%s\n' "$block" | grep -F >/dev/null "$pat" || { echo "$r missing fail-closed step: $pat"; exit 1; }
   done
 done
 
-echo "==> debug: bulk rules fail closed on sc-group collisions before stale clearing"
+echo "==> debug: bulk-sample validation guard present on every selected bulk sample"
+for r in validate_bulk_samples_cohort_untreated validate_bulk_samples_cohort_treated; do
+  block=$(rule_block "$r" "$TMPOXO/debug.txt")
+  printf '%s\n' "$block" | grep -F >/dev/null 'is a configured pair ID' || { echo "$r missing pair-ID validation guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'python3 scripts/export_config.py --sc-group-names main.oxoflow' || { echo "$r missing sc-group validation helper"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'collides with a single-cell group' || { echo "$r missing sc-group validation guard"; exit 1; }
+  guard_line=$(printf '%s\n' "$block" | grep -n 'is a configured pair ID' | cut -d: -f1)
+  mkdir_line=$(printf '%s\n' "$block" | grep -n 'mkdir -p' | head -1 | cut -d: -f1)
+  [ -n "$guard_line" ] && [ -n "$mkdir_line" ] && [ "$guard_line" -lt "$mkdir_line" ] || { echo "$r validation guard must precede marker creation"; exit 1; }
+done
+
+echo "==> debug: bulk rules fail closed on pair-ID/sc-group collisions before stale clearing"
 for r in merge_bams_cohort_untreated coverage_cohort_untreated; do
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq 'python3 scripts/export_config.py --sc-group-names main.oxoflow' || { echo "$r missing bulk/sc guard helper"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'collides with a single-cell group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'is a configured pair ID' || { echo "$r missing pair-ID guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'python3 scripts/export_config.py --sc-group-names main.oxoflow' || { echo "$r missing bulk/sc guard helper"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'collides with a single-cell group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
+  pair_line=$(printf '%s\n' "$block" | grep -n 'is a configured pair ID' | cut -d: -f1)
   guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a single-cell group' | cut -d: -f1)
   rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
-  [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r bulk guard must precede stale-output removal"; exit 1; }
+  [ -n "$pair_line" ] && [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$pair_line" -lt "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r bulk guards must precede stale-output removal"; exit 1; }
 done
 
 echo "==> debug: bamCoverage uses rule threads (4), never -p max"
 for r in coverage_cohort_untreated coverage_cohort_treated \
          coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq -- '--effectiveGenomeSize 2407883318 -p 4 -o "$out"' || { echo "$r missing bamCoverage -p {threads}"; exit 1; }
-  if printf '%s\n' "$block" | grep -Fq -- '-p max'; then echo "$r still uses bamCoverage -p max"; exit 1; fi
+  printf '%s\n' "$block" | grep -F >/dev/null -- '--effectiveGenomeSize 2407883318 -p 4 -o "$out"' || { echo "$r missing bamCoverage -p {threads}"; exit 1; }
+  if printf '%s\n' "$block" | grep -F >/dev/null -- '-p max'; then echo "$r still uses bamCoverage -p max"; exit 1; fi
 done
 
 echo "==> debug: sc rules guard against bulk group-name collisions before deleting outputs"
 for r in merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
          coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
-  printf '%s\n' "$block" | grep -Fq 'python3 scripts/export_config.py --runtime-bulk-samples main.oxoflow "$all_samples" "$pair_ids"' || { echo "$r missing runtime/declared bulk-sample guard helper"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'pair_id $_p collides with a bulk sample name' || { echo "$r missing pair/bulk overlap fail-closed guard"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'runtime samples_list/pairs_list overlap' || { echo "$r missing runtime pair/sample ambiguity guard"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"' || { echo "$r missing fallback samples_list guard source"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'pair_ids="Tmem26,chr1-1000-2000"' || { echo "$r missing fallback pairs_list guard source"; exit 1; }
-  printf '%s\n' "$block" | grep -Fq 'collides with a bulk group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
-  guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a bulk group' | cut -d: -f1)
+  printf '%s\n' "$block" | grep -F >/dev/null 'python3 scripts/export_config.py --runtime-bulk-samples main.oxoflow "$all_samples" "$pair_ids"' || { echo "$r missing runtime/declared bulk-sample guard helper"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'pair_id $_p collides with a bulk sample name' || { echo "$r missing pair/bulk overlap fail-closed guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'runtime samples_list/pairs_list overlap' || { echo "$r missing runtime pair/sample ambiguity guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'all_samples="Tmem26,chr1-1000-2000,treated,untreated"' || { echo "$r missing fallback samples_list guard source"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'pair_ids="Tmem26,chr1-1000-2000"' || { echo "$r missing fallback pairs_list guard source"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'collides with a bulk group' || { echo "$r missing bulk/sc collision guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null 'is a configured pair ID' || { echo "$r missing sc_group/pair-ID guard"; exit 1; }
+  printf '%s\n' "$block" | grep -F >/dev/null '_sorted_union' || { echo "$r missing canonical-baseline fallback check"; exit 1; }
+  pair_line=$(printf '%s\n' "$block" | grep -n 'is a configured pair ID' | head -1 | cut -d: -f1)
+  guard_line=$(printf '%s\n' "$block" | grep -n 'collides with a bulk group' | head -1 | cut -d: -f1)
   rm_line=$(printf '%s\n' "$block" | grep -n 'rm -f "$out"' | head -1 | cut -d: -f1)
-  [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r collision guard must precede stale-output removal"; exit 1; }
+  [ -n "$pair_line" ] && [ -n "$guard_line" ] && [ -n "$rm_line" ] && [ "$pair_line" -lt "$rm_line" ] && [ "$guard_line" -lt "$rm_line" ] || { echo "$r collision guards must precede stale-output removal"; exit 1; }
 done
 
 echo "==> debug: plot_tracks uses bulk+sc track groups, never derived samples_list"
 plot_block=$(rule_block "plot_tracks_Tmem26" "$TMPOXO/debug.txt")
-printf '%s\n' "$plot_block" | grep -Fq 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "plot_tracks group source changed"; exit 1; }
-printf '%s\n' "$plot_block" | grep -Fq -- '--color-palette "${palette[@]}"' || { echo "plot_tracks palette args changed"; exit 1; }
-printf '%s\n' "$plot_block" | grep -Fq 'missing/empty bigWig for track group' || { echo "plot_tracks missing bigWig guard"; exit 1; }
-if printf '%s\n' "$plot_block" | grep -Fq 'samples_list'; then echo "plot_tracks still uses samples_list"; exit 1; fi
-if printf '%s\n' "$plot_block" | grep -Fq 'bigWigs/chr1-1000-2000.bw'; then echo "plot_tracks asks for pair bigWig"; exit 1; fi
+printf '%s\n' "$plot_block" | grep -F >/dev/null 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "plot_tracks group source changed"; exit 1; }
+printf '%s\n' "$plot_block" | grep -F >/dev/null -- '--color-palette "${palette[@]}"' || { echo "plot_tracks palette args changed"; exit 1; }
+printf '%s\n' "$plot_block" | grep -F >/dev/null 'missing/empty bigWig for track group' || { echo "plot_tracks missing bigWig guard"; exit 1; }
+if printf '%s\n' "$plot_block" | grep -F >/dev/null 'samples_list'; then echo "plot_tracks still uses samples_list"; exit 1; fi
+if printf '%s\n' "$plot_block" | grep -F >/dev/null 'bigWigs/chr1-1000-2000.bw'; then echo "plot_tracks asks for pair bigWig"; exit 1; fi
 
 echo "==> debug: ucsc_hub uses bulk+sc track groups and clears stale outputs"
 ucsc_block=$(rule_block "ucsc_hub" "$TMPOXO/debug.txt")
-printf '%s\n' "$ucsc_block" | grep -Fq 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "ucsc_hub group source changed"; exit 1; }
-printf '%s\n' "$ucsc_block" | grep -Fq -- '--groups "$groups"' || { echo "ucsc_hub groups argument changed"; exit 1; }
-printf '%s\n' "$ucsc_block" | grep -Fq 'rm -f "$hubdir/genomes.txt"' || { echo "ucsc_hub missing stale output clear"; exit 1; }
-if printf '%s\n' "$ucsc_block" | grep -Fq 'samples_list'; then echo "ucsc_hub still uses samples_list"; exit 1; fi
+printf '%s\n' "$ucsc_block" | grep -F >/dev/null 'printf '\''%s,%s\n'\'' "untreated,treated" "g1,g2"' || { echo "ucsc_hub group source changed"; exit 1; }
+printf '%s\n' "$ucsc_block" | grep -F >/dev/null -- '--groups "$groups"' || { echo "ucsc_hub groups argument changed"; exit 1; }
+printf '%s\n' "$ucsc_block" | grep -F >/dev/null 'rm -f "$hubdir/genomes.txt"' || { echo "ucsc_hub missing stale output clear"; exit 1; }
+if printf '%s\n' "$ucsc_block" | grep -F >/dev/null 'samples_list'; then echo "ucsc_hub still uses samples_list"; exit 1; fi
 
 echo "==> debug: IGV + make_bed shells render track groups, strict mode, no stale masking"
 igv_block=$(rule_block "igv_report" "$TMPOXO/debug.txt")
 for pat in 'set -euo pipefail' 'rm -f "$out" "$out.tmp"' \
            'create_report "$bed" --genome mm10 --tracks "${bam_args[@]}" --output "$out"' \
            "grep -qi '<html'"; do
-  printf '%s\n' "$igv_block" | grep -Fq "$pat" || { echo "igv_report missing fail-closed step: $pat"; exit 1; }
+  printf '%s\n' "$igv_block" | grep -F >/dev/null "$pat" || { echo "igv_report missing fail-closed step: $pat"; exit 1; }
 done
-printf '%s\n' "$igv_block" | grep -Fq 'results/genome_tracks/merged_bams/untreated.bam results/genome_tracks/merged_bams/treated.bam results/genome_tracks/merged_bams/g1.bam results/genome_tracks/merged_bams/g2.bam' || { echo "igv_report track input list changed"; exit 1; }
-if printf '%s\n' "$igv_block" | grep -Fq 'chr1-1000-2000'; then echo "igv_report requests pair BAM"; exit 1; fi
+printf '%s\n' "$igv_block" | grep -F >/dev/null 'results/genome_tracks/merged_bams/untreated.bam results/genome_tracks/merged_bams/treated.bam results/genome_tracks/merged_bams/g1.bam results/genome_tracks/merged_bams/g2.bam' || { echo "igv_report track input list changed"; exit 1; }
+if printf '%s\n' "$igv_block" | grep -F >/dev/null 'chr1-1000-2000'; then echo "igv_report requests pair BAM"; exit 1; fi
 bed_block=$(rule_block "make_bed" "$TMPOXO/debug.txt")
-printf '%s\n' "$bed_block" | grep -Fq 'NF != 6' || { echo "make_bed missing input row validation"; exit 1; }
-printf '%s\n' "$bed_block" | grep -Fq 'NF == 6' || { echo "make_bed projection changed"; exit 1; }
-printf '%s\n' "$bed_block" | grep -Fq 'NF != 4' || { echo "make_bed missing BED4 validation"; exit 1; }
+printf '%s\n' "$bed_block" | grep -F >/dev/null 'NF != 6' || { echo "make_bed missing input row validation"; exit 1; }
+printf '%s\n' "$bed_block" | grep -F >/dev/null 'NF == 6' || { echo "make_bed projection changed"; exit 1; }
+printf '%s\n' "$bed_block" | grep -F >/dev/null 'NF != 4' || { echo "make_bed missing BED4 validation"; exit 1; }
 
 echo "==> debug: env_export shells clear stale output and validate"
 for r in env_export_pygenometracks env_export_sinto env_export_igv_reports; do
   block=$(rule_block "$r" "$TMPOXO/debug.txt")
   for pat in 'set -euo pipefail' 'rm -f "$out"' 'conda env export > "$out"' "grep -q '^name:'"; do
-    printf '%s\n' "$block" | grep -Fq "$pat" || { echo "$r missing fail-closed step: $pat"; exit 1; }
+    printf '%s\n' "$block" | grep -F >/dev/null "$pat" || { echo "$r missing fail-closed step: $pat"; exit 1; }
   done
 done
 

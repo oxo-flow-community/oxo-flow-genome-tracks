@@ -549,9 +549,9 @@ class TestWorkflowBulkSamples(unittest.TestCase):
             '[workflow]\nname = "w"\n'
             '[[sample_groups]]\nname = "cohort"\n'
             'samples = ["untreated", "treated"]\n'
-            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n'
             '[[pairs]]\npair_id = "chr1-1000-2000"\n'
-            'experiment = "chr1-1000-2000"\n')
+            'experiment = "chr1-1000-2000"\n'
+            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n')
         document = tomllib.loads(text)
         resolve = self.mod.resolve_runtime_bulk_samples
         pairs = "Tmem26,chr1-1000-2000"
@@ -574,8 +574,13 @@ class TestWorkflowBulkSamples(unittest.TestCase):
             ["g1", "treated", "untreated"])
         self.assertEqual(resolve(document, "treated", ""), ["treated"])
         # Runtime pair-name overlap / undeclared pairs / duplicates fail closed.
+        # An all-pair sheet renders the same *set* as the baseline union; it
+        # must fail closed instead of taking a set-equality baseline shortcut.
         for samples, runtime_pairs, needle in (
                 ("untreated,treated,Tmem26", pairs, "overlap"),
+                ("untreated,treated,Tmem26,chr1-1000-2000",
+                 pairs, "overlap"),
+                ("Tmem26", "", "overlap"),
                 ("untreated,treated,g1", "Unknown", "undeclared pair_id"),
                 ("untreated,untreated", pairs, "duplicate identifiers"),
                 ("untreated,,treated", pairs, "malformed runtime")):
@@ -589,6 +594,7 @@ class TestWorkflowBulkSamples(unittest.TestCase):
             '[config]\nsc_groups = "g1,g2"\n'
             '[[sample_groups]]\nname = "cohort"\n'
             'samples = ["untreated", "treated"]\n'
+            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n'
             '[[values]]\nname = "sc_group"\nvalues = ["g1", "g2"]\n')
         self.assertEqual(
             self.mod.workflow_sc_group_names(tomllib.loads(text)),
@@ -604,6 +610,9 @@ class TestWorkflowBulkSamples(unittest.TestCase):
              "malformed config.sc_groups"),
             (text.replace('values = ["g1", "g2"]', 'values = ["g1", 2]'),
              "empty/non-string id"),
+            (text.replace('values = ["g1", "g2"]',
+                          'values = ["Tmem26", "g2"]'),
+             "collides with a [[pairs]] pair_id"),
         ]
         for bad_text, needle in bad:
             with self.assertRaises(ValueError, msg=needle) as ctx:
@@ -621,7 +630,9 @@ class TestWorkflowBulkSamples(unittest.TestCase):
 
     def test_mutation_runtime_reconciliation_ignored_detected(self):
         source = SCRIPT.read_text()
-        old = ("    bulk_static, pairs_static = _workflow_sample_sources(document)\n"
+        old = ("    (bulk_static, pairs_static, bulk_declared,\n"
+               "     pairs_declared) = "
+               "_workflow_sample_sources_full(document)\n"
                "    samples = _split_runtime_list(runtime_samples_list, "
                "\"samples_list\")\n")
         self.assertEqual(source.count(old), 1)
@@ -643,6 +654,51 @@ class TestWorkflowBulkSamples(unittest.TestCase):
             got,
             self.mod.resolve_runtime_bulk_samples(
                 document, "untreated,treated,g1", "Tmem26"))
+
+
+    def test_mutation_restored_baseline_shortcut_detected(self):
+        source = SCRIPT.read_text()
+        old = '''    canonical_baselines = {
+        tuple(sorted(static_union)),
+        tuple(list(bulk_declared) + list(pairs_declared)),
+    }
+    # Check overlap against both declared and rendered pair IDs: a runtime
+    # @sheet replacement can drop pairs_list from the rendered config while
+    # still selecting a declared pair ID as a bulk sample.
+    overlap = sorted(set(samples) & (set(pairs) | set(pairs_static)))
+    if overlap:
+        baseline = (
+            set(samples) == static_union
+            and set(pairs) == set(pairs_static)
+            and tuple(samples) in canonical_baselines
+        )
+        if baseline:
+            return bulk_static
+        raise ValueError('''
+        mutant_old = '''    if set(samples) == static_union and set(pairs) == set(pairs_static):
+        return bulk_static  # MUTANT: restored baseline shortcut
+    overlap = sorted(set(samples) & (set(pairs) | set(pairs_static)))
+    if overlap:
+        raise ValueError('''
+        self.assertEqual(source.count(old), 1)
+        mutant_source = source.replace(old, mutant_old, 1)
+        mutant = _load_module_from_source(mutant_source,
+                                          "baseline_shortcut_mutant")
+        document = tomllib.loads(
+            '[workflow]\nname = "w"\n'
+            '[[sample_groups]]\nname = "cohort"\n'
+            'samples = ["untreated", "treated"]\n'
+            '[[pairs]]\npair_id = "chr1-1000-2000"\n'
+            'experiment = "chr1-1000-2000"\n'
+            '[[pairs]]\npair_id = "Tmem26"\nexperiment = "Tmem26"\n')
+        all_pair = "untreated,treated,Tmem26,chr1-1000-2000"
+        pairs = "Tmem26,chr1-1000-2000"
+        self.assertEqual(
+            mutant["resolve_runtime_bulk_samples"](document, all_pair, pairs),
+            ["treated", "untreated"])
+        with self.assertRaises(ValueError) as ctx:
+            self.mod.resolve_runtime_bulk_samples(document, all_pair, pairs)
+        self.assertIn("overlap", str(ctx.exception))
 
 
 class TestRealPre311Interpreter(unittest.TestCase):

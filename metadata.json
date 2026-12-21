@@ -6,13 +6,20 @@
   "engine": "snakemake",
   "verification": {
     "coverage": "default-path",
-    "summary": "Default bulk path and the original single-stage single-cell chain were live-verified on tx-ubuntu (2026-08-23). The current workflow is additionally covered by executed local/CI fixture, stub and real-engine sandbox tests (test/run_rules.py, test/engine_workdir_checks.py, test/test_script_linking.py, test/test_scripts.py, test/test_export_config_toml.py), including stale sc_bams/sample-removal exact-input behavior, duplicate-gene/negative-start annotation boundaries, the gated plot_tracks, make_bed/igv_report and env_export branches with failure/rerun injection, explicit/runtime bulk-sc collision guards on both bulk and sc rules (fail-closed on pair_id/bulk-sample overlap, runtime --samples sheet/filter override collisions, duplicate identifiers, runtime pair/sample ambiguity and undeclared runtime pair IDs; pair-only names non-false-positive; extracted-shell fallback; guard/mutation checks), real-engine external --workdir targeted sc/representative runs with declared script inputs and a static dynamic/transitive script-linking sweep, and differential/fail-closed TOML fallback tests (including lone-CR/CRLF CLI parity). The refactored two-stage sc split and the opt-in branches have NOT been re-run live with real sinto/gtracks/igv-reports/conda envs.",
+    "summary": "Default bulk path and the original single-stage single-cell chain were live-verified on tx-ubuntu (2026-08-23). The current workflow is additionally covered by executed local/CI fixture, stub and real-engine sandbox tests (test/run_rules.py, test/engine_workdir_checks.py, test/test_script_linking.py, test/test_scripts.py, test/test_export_config_toml.py), including stale sc_bams/sample-removal exact-input behavior, duplicate-gene/negative-start annotation boundaries, the gated plot_tracks, make_bed/igv_report and env_export branches with failure/rerun injection, explicit/runtime bulk-sc collision guards on both bulk and sc rules plus a per-bulk-sample validate_bulk_samples dependency (fail-closed on pair_id/bulk-sample overlap, runtime --samples sheet/filter override collisions including all-pair sheets whose rendered name set equals the baseline union in any order, sc_group==pair ID in targeted runs, duplicate identifiers, runtime pair/sample ambiguity and undeclared runtime pair IDs; baseline pair IDs in the rendered samples_list are not bulk samples, but a bulk sample equal to a pair ID or an sc_group equal to a pair ID fails closed; canonical-order helper baseline and conservative extracted-shell fallback; guard/mutation checks), real-engine external --workdir targeted sc/representative runs with declared script inputs and a static dynamic/transitive script-linking sweep, and differential/fail-closed TOML fallback tests (including lone-CR/CRLF CLI parity). The refactored two-stage sc split and the opt-in branches have NOT been re-run live with real sinto/gtracks/igv-reports/conda envs.",
     "default_path_live_verified": [
-      "merge_bams", "coverage", "annotate_genes", "ucsc_hub",
-      "annot_export", "gene_list_export", "config_export"
+      "merge_bams",
+      "coverage",
+      "annotate_genes",
+      "ucsc_hub",
+      "annot_export",
+      "gene_list_export",
+      "config_export"
     ],
     "single_cell_live_verified_original_single_stage_only": [
-      "split_sc_bam (original single-stage)", "merge_sc_bams", "coverage_sc"
+      "split_sc_bam (original single-stage)",
+      "merge_sc_bams",
+      "coverage_sc"
     ],
     "executed_with_stubs_or_fixtures": [
       "plot_tracks (plot_enabled=true, gtracks stub, real gene Tmem26 + region annotation)",
@@ -21,7 +28,8 @@
       "split_sc_bam_sinto + split_sc_bam (sinto/samtools stubs)",
       "merge_sc_bams exact config.sc_samples inputs / stale sc_bams exclusion (samtools stub)",
       "annotate_genes duplicate-gene rejection, negative-start clamp, negative base_buffer rejection",
-      "env_export_pygenometracks + env_export_sinto + env_export_igv_reports (conda stub, shell only)"
+      "env_export_pygenometracks + env_export_sinto + env_export_igv_reports (conda stub, shell only)",
+      "validate_bulk_samples per-bulk-sample pair-ID/sc-group validation dependency (targeted sc and full-run all-pair sheets fail closed before shared outputs)"
     ],
     "not_live_verified": [
       "two-stage split_sc_bam_sinto -> split_sc_bam with real sinto",
@@ -46,11 +54,50 @@
   "created": "2026-08-15",
   "updated": "2026-12-22",
   "domain": "genomics",
-  "tags": ["epigenomics", "genome-tracks", "bigwig", "coverage", "visualization", "ucsc-hub", "deeptools", "pygenometracks", "snakemake", "single-cell", "sinto", "igv"],
-  "scope": ["merge_bams", "coverage", "annotate_genes", "plot_tracks", "ucsc_hub", "split_sc_bam_sinto", "split_sc_bam", "merge_sc_bams", "coverage_sc", "make_bed", "igv_report", "annot_export", "gene_list_export", "config_export", "env_export_pygenometracks", "env_export_sinto", "env_export_igv_reports"],
+  "tags": [
+    "epigenomics",
+    "genome-tracks",
+    "bigwig",
+    "coverage",
+    "visualization",
+    "ucsc-hub",
+    "deeptools",
+    "pygenometracks",
+    "snakemake",
+    "single-cell",
+    "sinto",
+    "igv"
+  ],
+  "scope": [
+    "merge_bams",
+    "coverage",
+    "annotate_genes",
+    "plot_tracks",
+    "ucsc_hub",
+    "split_sc_bam_sinto",
+    "split_sc_bam",
+    "merge_sc_bams",
+    "coverage_sc",
+    "make_bed",
+    "igv_report",
+    "annot_export",
+    "gene_list_export",
+    "config_export",
+    "env_export_pygenometracks",
+    "env_export_sinto",
+    "env_export_igv_reports",
+    "validate_bulk_samples"
+  ],
   "excluded": [],
-  "rule_count": 17,
-  "tools": ["samtools", "deeptools", "pygenometracks", "gtracks", "sinto", "igv-reports"],
+  "rule_count": 18,
+  "tools": [
+    "samtools",
+    "deeptools",
+    "pygenometracks",
+    "gtracks",
+    "sinto",
+    "igv-reports"
+  ],
   "description": "Merge BAM files per experimental group with samtools, compute normalized bigWig coverage with deepTools bamCoverage (RPGC by default), plot isoform-aware per-gene and per-region genome tracks with gtracks/pyGenomeTracks, and publish a UCSC genome browser track hub — end-to-end track generation for RNA-seq, ATAC-seq and other aligned BAM data, plus the single-cell branch (sinto per-cell-barcode splitting of sc BAMs into per-group BAMs), an opt-in IGV report of all merged BAMs over the annotated gene regions (DRAFT env, stub-tested), and opt-in conda environment export rules (env_export_*, conda env export; DRAFT, stub-tested).",
   "installation": {
     "engine": "oxo-flow >= 0.36.1 (tested with 0.36.1)",
@@ -60,7 +107,7 @@
       "sample annotation CSV with a group column (sample_annotation; group values drive merge/coverage/hub fan-out)",
       "gene list CSV with gene_region,ymax columns (gene_list; gene symbols or chr:start-end regions)",
       "genome BED for gene annotation (genome_bed, plain or gzipped; 12-column UCSC layout expected, e.g. ref.bed.gz; header/blank lines skipped, malformed rows fail clearly); no genome FASTA or annotation GTF required",
-      "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group, and config.sc_samples must list the same ids as [[values]] sc_sample (merge_sc_bams builds exact inputs from it); sc group names must be disjoint from bulk group names across all [[sample_groups]] entries and runtime --samples sheets/filters (merge_sc_bams/coverage_sc/bulk merge_bams/coverage reconcile declared and engine-rendered runtime sample lists via scripts/export_config.py --runtime-bulk-samples/--sc-group-names, fail closed before deleting shared outputs on a collision, pair_id/bulk-sample overlap, duplicate identifiers, runtime pair/sample ambiguity or undeclared runtime pair IDs; pair-only names do not false-positive; sc_enabled=false skips the bulk-side guard); external --workdir runs link declared main.oxoflow/scripts/export_config.py inputs",
+      "single-cell samples (optional): one CB-tagged BAM per sc sample at <sc_bam_dir>/<sc_id>.bam + a 2-column barcode TSV (barcode<TAB>group, no header) at <sc_metadata>/<sc_id>.tsv; group values of TSV col 2 must be declared in config.sc_groups and [[values]] sc_group, and config.sc_samples must list the same ids as [[values]] sc_sample (merge_sc_bams builds exact inputs from it); sc group names must be disjoint from bulk group names across all [[sample_groups]] entries and runtime --samples sheets/filters (merge_sc_bams/coverage_sc/bulk merge_bams/coverage reconcile declared and engine-rendered runtime sample lists via scripts/export_config.py --runtime-bulk-samples/--sc-group-names, fail closed before deleting shared outputs on a collision, pair_id/bulk-sample overlap, duplicate identifiers, runtime pair/sample ambiguity or undeclared runtime pair IDs; a sc_group or bulk sample equal to a pair ID fails closed (including targeted sc runs and runtime sheets adding all pair IDs, even when the rendered name set equals the baseline union); validate_bulk_samples validates every selected bulk sample before guarded rules run; baseline pair IDs in samples_list are not bulk samples; extracted-shell fallback accepts only canonical sorted baseline overlap and fails closed otherwise; sc_enabled=false skips the bulk-side sc-group guard); external --workdir runs link declared main.oxoflow/scripts/export_config.py inputs",
       "compute: up to 4 CPUs / 4 GB per rule (samtools merge, bamCoverage and sinto filterbarcodes at threads=4/4000M); helper rules and the per-group split_sc_bam publisher need 1 CPU / 1 GB; igv_report is fixed at the upstream 8000 MB minimum",
       "conda/mamba to build the pinned environments (pyGenomeTracks: samtools 1.19.2, deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, seaborn 0.12.2, pybedtools 0.10.0, gff2bed 1.0.3, pytest 8.3.5, gtracks 1.12.6 via pip --require-hashes with wheel/sdist sha256 lock; sinto: sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0; igv-reports 1.14.1 / python 3.8.19 / pysam 0.22.0 for the opt-in IGV report); helper rules need only a system python3 (3.8+; config_export uses tomllib on 3.11+ and an embedded stdlib TOML reader for [config] on older pythons that supports arrays of tables/quoted+dotted keys/inline tables/multiline strings/strict numbers, preserves lone-CR/CRLF rejection parity, and fails closed with line/column errors on invalid TOML; its --bulk-samples/--runtime-bulk-samples/--sc-group-names modes reconcile explicit and runtime sample/sc-group lists for the collision guards)",
       "disk: results/ for merged BAMs, bigWigs, track plots, the UCSC hub, single-cell split staging (sc_sinto/) and the IGV report"

@@ -645,17 +645,36 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                      if entry["name"] == "sc_group" for v in entry["values"]]
         sc_cfg = [s for s in wf["config"]["sc_groups"].split(",") if s]
         self.assertEqual(sorted(sc_cfg), sorted(sc_values))
+        pairs = [p["pair_id"] for p in wf.get("pairs", [])]
         self.assertFalse(set(bulk) & set(sc_cfg),
                          "bulk/sc group names overlap: {} vs {}".format(bulk, sc_cfg))
         self.assertFalse(set(bulk) & set(sc_values))
+        self.assertFalse(set(pairs) & set(sc_cfg),
+                         "pair/sc group names overlap: {} vs {}".format(
+                             pairs, sc_cfg))
+        self.assertFalse(set(pairs) & set(sc_values))
         # Guard-check all bulk samples across EVERY [[sample_groups]] entry
         # from the explicit workflow declarations, failing closed on
         # pair_id/bulk collisions and duplicate identifiers.
         self.assertEqual(wf["config"].get("pairs_list"), "",
                          "pairs_list template default missing")
         rules = {r["name"]: r for r in wf["rules"]}
+        validation = rules["validate_bulk_samples"]
+        self.assertIn("main.oxoflow", validation.get("input", []))
+        self.assertIn("scripts/export_config.py", validation.get("input", []))
+        self.assertIn(
+            "python3 scripts/export_config.py --sc-group-names main.oxoflow",
+            validation["shell"])
+        self.assertIn("is a configured pair ID", validation["shell"])
+        self.assertIn("collides with a single-cell group", validation["shell"])
+        self.assertIn("runtime samples_list/pairs_list overlap", validation["shell"])
+        self.assertLess(validation["shell"].index("is a configured pair ID"),
+                        validation["shell"].index("mkdir -p"),
+                        "validation pair guard must precede marker creation")
         for name in ("merge_bams", "coverage"):
             shell = rules[name]["shell"]
+            self.assertIn("validate_bulk_samples",
+                          rules[name].get("depends_on", []), name)
             self.assertIn("main.oxoflow", rules[name].get("input", []), name)
             self.assertIn("scripts/export_config.py",
                           rules[name].get("input", []), name)
@@ -663,7 +682,11 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                 "python3 scripts/export_config.py --sc-group-names "
                 "main.oxoflow", shell, name)
             self.assertIn("collides with a single-cell group", shell, name)
+            self.assertIn("is a configured pair ID", shell, name)
             self.assertIn('{config.sc_enabled}', shell, name)
+            self.assertLess(shell.index("is a configured pair ID"),
+                            shell.index('rm -f "$out"'),
+                            name + ": pair guard must precede stale-output removal")
             self.assertLess(shell.index("collides with a single-cell group"),
                             shell.index('rm -f "$out"'),
                             name + ": bulk guard must precede stale-output removal")
@@ -689,6 +712,13 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                 "runtime samples_list/pairs_list overlap", shell, name)
             self.assertIn('bulk_groups="${bulk_groups:+$bulk_groups,}$_name"',
                           shell, name)
+            self.assertIn("validate_bulk_samples",
+                          rules[name].get("depends_on", []), name)
+            self.assertIn("is a configured pair ID", shell, name)
+            self.assertIn("_sorted_union", shell, name)
+            self.assertLess(shell.index("is a configured pair ID"),
+                            shell.index('rm -f "$out"'),
+                            name + ": sc pair-ID guard must run before stale-output removal")
             self.assertLess(shell.index("collides with a bulk group"),
                             shell.index('rm -f "$out"'),
                             name + ": collision guard must run before stale-output removal")

@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 _SCRIPT_REF_RE = re.compile(
     r"scripts/[A-Za-z0-9_./-]+\.(?:py|sh|R|r|pl|rb|awk)")
+_DYNAMIC_SCRIPT_REF_RE = re.compile(
+    r"scripts/[A-Za-z0-9_./${}*?\[\]-]*[\$*\[?]"
+    r"[A-Za-z0-9_./${}*?\[\]-]*\.(?:py|sh|R|r|pl|rb|awk)")
 
 
 def strip_shell_comments(shell):
@@ -135,6 +138,8 @@ def shell_script_refs(shell, scripts_root=SCRIPTS):
                 dynamic.add(value)
     for match in _SCRIPT_REF_RE.finditer(clean):
         refs.add(match.group(0))
+    for match in _DYNAMIC_SCRIPT_REF_RE.finditer(clean):
+        dynamic.add(match.group(0))
     for match in re.finditer(
             r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/"
             r"([A-Za-z0-9_./-]+\.(?:py|sh|R|r|pl|rb|awk))", clean):
@@ -213,6 +218,7 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
         self.assertEqual(self._errors(), [])
         rules = {r["name"]: r for r in self.rules}
         for name, expected in {
+                "validate_bulk_samples": "scripts/export_config.py",
                 "annotate_genes": "scripts/annotate_genes.py",
                 "ucsc_hub": "scripts/ucsc_hub.py",
                 "config_export": "scripts/export_config.py",
@@ -246,6 +252,20 @@ class TestRuleScriptSourceLinking(unittest.TestCase):
         errors = self._errors(rules)
         self.assertTrue(any("scripts/export_config.py" in e for e in errors),
                         errors)
+
+    def test_mutation_dynamic_path_tail_and_globs_detected(self):
+        for snippet in (
+                "python3 scripts/${HELPER_NAME}.py\n",
+                "python3 scripts/$HELPER.py\n",
+                "python3 scripts/*.py\n",
+                "python3 scripts/helpers/$NAME.py\n"):
+            rules = [dict(r) for r in self.rules]
+            for rule in rules:
+                if rule["name"] == "annotate_genes":
+                    rule["shell"] = rule["shell"].rstrip() + "\n" + snippet
+            errors = self._errors(rules)
+            self.assertTrue(any("unresolved dynamic script" in e for e in errors),
+                            (snippet, errors))
 
     def test_mutation_unresolved_dynamic_script_ref_detected(self):
         rules = [dict(r) for r in self.rules]
