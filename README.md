@@ -135,10 +135,11 @@ Derived from `main.oxoflow`:
   `config.sc_groups`) and are skipped when `sc_enabled=false`. All
   script-using rules declare `scripts/...` (and the guard rules declare
   `main.oxoflow`) as inputs so external `--workdir` targeted runs
-  source-link helper scripts even when invoked inside `$()`; a static guard
-  sweeps the whole workflow for undeclared script references. The core
-  guarantee is not exhaustive static analysis: every shipped rule shell
-  invokes only literal `scripts/...` paths declared as rule inputs, verified by
+  source-link helper scripts even when invoked inside `$()`; a defensive static
+  guard checks rule shells for the explicitly tested script-reference classes
+  below. The core guarantee is not exhaustive static analysis: every shipped
+  rule shell invokes only literal `scripts/...` paths declared as rule inputs,
+  verified by
   `validate`/`lint`, the static tests, and the real-engine external
   `--workdir` tests. `test/test_script_linking.py` is a **defensive static
   heuristic** covering only the explicitly listed/tested classes below; it is
