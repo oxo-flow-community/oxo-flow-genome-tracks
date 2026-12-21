@@ -137,29 +137,45 @@ Derived from `main.oxoflow`:
   `main.oxoflow`) as inputs so external `--workdir` targeted runs
   source-link helper scripts even when invoked inside `$()`; a static guard
   sweeps the whole workflow for undeclared script references. It parses shell
-  commands and applies a fail-closed rule to script positions: for
-  interpreter commands (`python`/`python3`, `bash`/`sh`/`zsh`/`dash`/etc.,
-  `Rscript`, `perl`/`ruby`/`node`/`php`/`lua`/`julia`, `awk -f`; respecting
-  `-c`/`-m`/`-e` inline-code and `awk -f` semantics), the positional
-  script-file argument (the first non-option argument after interpreter
-  options) must be a fully literal path resolving to declared input scripts;
-  direct executable script-path command words are checked the same way, and
-  shell `bash -c`/`sh -c` code is recursively analyzed. Any shell expansion
-  (`$VAR`, `${...}`, `$(...)`, backticks), glob (`*`, `?`, `[]`, POSIX
-  classes), quote-adjacent variable splice, partial/globbed extension,
-  variable-carried basename+extension, tracked `VAR=scripts` directory
-  concatenation, or unresolved assignment-derived content in that script
-  position is unresolved dynamic -- even without a literal script extension
-  and even when a known assignment gives a recognizable preview (e.g.
-  `SDIR=scripts/; python3 ${SDIR}helper.py`, `P=scripts/helper; python3 $P.py`).
-  Fully literal script paths must be declared inputs; fully literal
-  non-script files under `scripts/` (e.g. `README.md`) are allowed when not
-  used as a script argument. Non-script options, arguments and data paths
-  (e.g. `--outdir $OUT`, `--threads $T`, data globs, `$(date).log`) are not
-  treated as script invocations even when they contain literal or dynamic
-  script-extension names; only interpreter script positions and direct
-  script-like command words are checked (dynamic script-like command words
-  outside `scripts/`, e.g. `$(pwd)/helper.py`, are flagged fail-closed).
+  commands and applies fail-closed rules to script positions. Interpreter
+  commands (`python`/`python3`, `bash`/`sh`/`zsh`/`dash`/etc., `Rscript`,
+  `perl`/`ruby`/`node`/`php`/`lua`/`julia`, `awk`/`gawk` `-f`/`--file`,
+  `source`/`.`) use per-interpreter option tables to locate the positional
+  script-file argument: Python `-c`/`-m`; shell clustered `-c` (and `-s`
+  stdin mode); Perl `-e`/`-E`; Ruby `-e`; Node `-e`/`-p`/`--eval`/`--print`;
+  PHP `-r` inline vs `-f`/`--file` script; Rscript `-e`/`--expr` vs
+  `--file`; awk/gawk `-f`/`--file` (attached `-fFILE`, `--file=FILE`, or
+  separate); Lua/Julia `-e`. Option arguments (`-Mmodule`, `-Ipath`,
+  `-Kcode`, `-dkey=val`, Ruby `-E`/`-K`, Python `-W`/`-X`, Node `-r`/`-C`,
+  etc.) are skipped explicitly; arbitrary option letters such as `e` are
+  never mistaken for inline execution. Interpreter script arguments and
+  direct executable script command words must be fully literal paths
+  resolving to declared rule inputs, except that a fully literal tracked
+  scripts-directory assignment (`SDIR=scripts`/`scripts/`/`./scripts`) plus a
+  purely literal concatenation resolves literally (e.g. `SDIR=scripts;
+  python3 "$SDIR/helper.py"`, `"$SDIR/helper".py`, `"${SDIR}helper.py"`); any
+  remaining shell expansion (`$VAR`, `${...}`, `$(...)`, backticks), glob
+  (`*`, `?`, `[]`, POSIX classes), quote-adjacent variable splice,
+  partial/globbed extension, variable-carried prefix + extension
+  (`P=scripts/helper; python3 $P.py`), or unresolved assignment-derived
+  content in that script position is unresolved dynamic with a best-effort
+  preview. Supported shell-wrapper prefixes (including absolute paths,
+  `env`/`env -S` re-splitting, `timeout` signal/kill-after/duration options,
+  `sudo` option maps, `nice`, `nohup`, `stdbuf`, `ionice`, `command`, `exec`,
+  `time`, `builtin`, `xargs`) are unwrapped so the wrapped interpreter or
+  script is checked; shell `bash -c`/`sh -c` and `eval` code is recursively
+  analyzed. An interpreter reading its program from stdin (heredoc,
+  here-string, `<` redirection, or a pipeline) with no script argument and
+  no inline-code option fails closed as unresolved stdin interpreter input;
+  heredoc bodies are skipped as shell commands. Fully literal script paths
+  must be declared inputs; fully literal non-script files under `scripts/`
+  (e.g. `README.md`) are allowed when not used as a script argument.
+  Non-script options, arguments and data paths (e.g. `--outdir $OUT`,
+  `--threads $T`, data globs, `$(date).log`) are not treated as script
+  invocations even when they contain literal or dynamic script-extension
+  names; only interpreter script positions and direct script-like command
+  words are checked (dynamic script-like command words outside `scripts/`,
+  e.g. `$(pwd)/helper.py`, are flagged fail-closed).
   Extracted shells outside a workflow tree fall back to the
   rendered `samples_list`/`pairs_list` rules: overlap is accepted only for
   the canonical sorted baseline union; any other overlap (including all-pair
@@ -347,21 +363,30 @@ lists:
   exist; it is also exported verbatim by `config_export`).
 `test/test_scripts.py` and `test/test_script_linking.py` assert static
 disjointness, guard source, and a command-aware fail-closed sweep for shell
-script invocations: interpreter positional script arguments (Python, shells,
-Rscript, perl/ruby/node/php/lua/julia, awk `-f`, with `-c`/`-m`/`-e` inline
-semantics and recursive shell `-c` code) and direct executable script paths
-must be fully literal declared inputs. Dynamic `$()`/backtick/`${VAR}` tails,
-quoted/adjacent splices, partial/globbed extensions such as
-`helper.p?`/`helper.[p]y`/`helper.*`, `scripts/*`, variable-carried
-filenames (`H=helper.py; scripts/$H`), tracked trailing-slash scripts
-directories concatenated without a literal slash
-(`SDIR=scripts/; python3 ${SDIR}helper.py`), variable-carried prefixes plus
-appended extensions (`P=scripts/helper; python3 $P.py`), nested/combined
-forms and transitive script chains are unresolved dynamic; non-script options
-and data globs (`--outdir $OUT`, `--threads $T`, `data/*.bam`, `$(date).log`),
-fully literal non-script paths (`scripts/README.md`), safe inline evaluation
-(`python3 -c`, `bash -c`, `Rscript -e`, `perl -ne`, `awk` inline) and
-clearly non-script expansions outside `scripts/` are ignored;
+script invocations: exact per-interpreter option tables (Python `-c`/`-m`;
+shell clustered flags/`-c`/`-s`; Perl `-e`/`-E` vs `-M`/`-I`/`-K`/`-d`;
+Ruby `-e` vs `-E`/`-K`/`-I`; Node `-e`/`-p`/`--eval`/`--print` vs
+`-r`/`-C`; PHP `-r` vs `-f`/`--file`; Rscript `-e`/`--expr` vs `--file`;
+awk/gawk `-f`/`--file` including attached `-fFILE`/`--file=FILE`; Lua/Julia
+`-e`), wrapper prefixes (`/usr/bin/env`, `env -S` re-splitting, `timeout`
+`-s`/`-k`/`--signal`/`--kill-after`/duration, `sudo` `--user`/`-u`/`-g`/
+etc., `nice -n`, `nohup`, `stdbuf`, `ionice`, `command`, `exec`, `time`,
+`builtin`, `xargs`), recursive shell `-c`/`eval`, and stdin
+heredoc/here-string/redirection/pipe detection for interpreters without a
+script argument. Interpreter positional script arguments and direct
+executable script paths must be fully literal declared inputs, with fully
+literal tracked scripts-directory concatenations resolving
+(`SDIR=scripts; python3 "$SDIR/helper.py"`, `"$SDIR/helper".py`,
+`"${SDIR}helper.py"`); dynamic `$()`/backtick/`${VAR}` tails, quoted/adjacent
+splices, partial/globbed extensions (`helper.p?`, `helper.[p]y`, `helper.*`,
+`scripts/*`), variable-carried filenames (`H=helper.py; scripts/$H`),
+variable-carried prefixes plus appended extensions (`P=scripts/helper;
+python3 $P.py`), nested/combined forms and transitive script chains are
+unresolved dynamic. Non-script options and data globs (`--outdir $OUT`,
+`--threads $T`, `data/*.bam`, `$(date).log`), fully literal non-script paths
+(`scripts/README.md`), safe inline evaluation (`python3 -c`, `bash -c`,
+`Rscript -e`, `perl -ne`, `node -p`, `php -r`, `awk` inline) and clearly
+non-script expansions outside `scripts/` are ignored;
 `test/run_rules.py` renders and executes extra
 `[[sample_groups]]` entries, pair/bulk overlaps, and runtime sample-list
 overrides with mutations; `test/engine_workdir_checks.py` runs the real
@@ -443,16 +468,22 @@ conda pin audit, pip-lock hash/Requires-Dist closure and mutation checks,
 container-directive sweep; plus `test/test_script_linking.py`: command-aware
 fail-closed sweep requiring interpreter positional script arguments and
 direct executable script command words to be fully literal declared inputs --
-including quoted-suffix substitutions/backticks
-(`"scripts/$(basename ucsc_hub)".py`, ``"scripts/`echo ucsc_hub`".py``,
-`"scripts/${NAME}".py`), globbed extensions (`helper.p?`, `helper.[p]y`,
-`helper.*`, `scripts/*`), variable-carried filenames/prefix+extension
-(`H=helper.py; scripts/$H`, `P=scripts/helper; python3 $P.py`), tracked
-trailing-slash directory concatenation (`SDIR=scripts/; python3
-${SDIR}helper.py`, `SDIR="scripts/"; python3 ${SDIR}helper.py`), nested
-`$(basename ...)`/quoted splices, recursive `bash -c`/`sh -c` code, other
-interpreter options (`bash -euo pipefail ...`), and transitive script chains
--- while safe inline `-c`/`-m`/`-e` execution, non-script options/data globs
+including exact option tables (`perl -Mfeature`, `perl -I/path`,
+`ruby -Ke`, `ruby -Ilib/e`, `php -dmemory_limit=1G`, `php -fFILE`/`--file`,
+`gawk --file=FILE`/`--file`, `bash -e`, `python3 -E`, Node/Rscript/Lua/Julia
+options), wrapper variants (`/usr/bin/env`, `env -S`, `timeout -s/-k`,
+`sudo --user/-u/-g`, `nice -n`, `stdbuf`, `ionice`, `command`, `exec`,
+`xargs`, `nohup`), stdin heredoc/here-string/redirection/pipe fail-closed
+errors, tracked-literal resolution (`SDIR=scripts; python3
+"$SDIR/helper.py"`, `"$SDIR/helper".py`, `"${SDIR}helper.py"`) versus
+dynamic suffixes (`"${SDIR}$(basename helper).py"`), quoted-suffix
+substitutions/backticks (`"scripts/$(basename ucsc_hub)".py`,
+``"scripts/`echo ucsc_hub`".py``, `"scripts/${NAME}".py`), globbed extensions
+(`helper.p?`, `helper.[p]y`, `helper.*`, `scripts/*`), variable-carried
+filenames/prefix+extension (`H=helper.py; scripts/$H`, `P=scripts/helper;
+python3 $P.py`), nested `$(basename ...)`/quoted splices, recursive
+`bash -c`/`sh -c`/`eval` code, and transitive script chains -- while safe
+inline `-c`/`-m`/`-e`/`-p`/`-r` execution, non-script options/data globs
 (`--outdir $OUT`, `--threads $T`, `data/*.bam`, `$(date).log`), literal
 non-script files (`scripts/README.md`) and non-script expansions outside
 `scripts/` are allowed; with regression, false-positive, and mutation tests
