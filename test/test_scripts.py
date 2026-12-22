@@ -704,6 +704,13 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                        "gff2bed 1.0.3", "gtracks 1.12.6", "--require-hashes"):
             self.assertIn(needle, reqs)
         self.assertIn("0.36.1", meta["installation"]["engine"])
+        # Ports declare the UPSTREAM workflow engine (workflow-repo-spec:
+        # nextflow|snakemake for ports; oxo-flow is only for originals).
+        # The oxo-flow runtime requirement lives in installation.engine.
+        self.assertEqual(meta.get("origin"), "port")
+        self.assertEqual(meta.get("engine"), "snakemake")
+        self.assertEqual(meta.get("source", {}).get("repo"),
+                         "epigen/genome_tracks")
         self.assertNotEqual(meta.get("rating"), "live-verified")
         verification = meta.get("verification")
         self.assertIsInstance(verification, dict)
