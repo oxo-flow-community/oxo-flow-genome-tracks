@@ -1,34 +1,23 @@
 # oxo-flow port of epigen/genome_tracks v2.0.5 (sha e7016b746d98be1e824ed6a3b767574458ce7cf7)
 # Default main path: BAM input -> optional per-group merge (samtools) ->
-# deepTools coverage (bamCoverage) -> bigWig -> genome track plots (gtracks)
-# + UCSC track hub. Single-cell mode (sinto barcode splitting, sc_enabled):
-# the original single-stage chain was live-verified (2026-08-23, tx-ubuntu,
-# exit 0; the tree that became main via PR #2 — see the site audit
-# docs/about/audits/genome-tracks-2026-08.md); the current two-stage split is
-# validate/lint/dry-run + stub/fixture executed, not yet live-run.
-# The IGV-report rules (make_bed + igv_report, igv_report_enabled) and the
-# conda-env documentation rules (env_export_*, env_export_enabled) are
-# opt-in / DRAFT: validated, dry-run tested, and executed with deterministic
-# stub tools + fixtures in test/run_rules.py, but not yet run with the real
-# igv-reports env / built conda envs. plot_tracks (plot_enabled) is likewise
-# opt-in and covered by executed fixture tests with a gtracks stub.
+# deepTools coverage (bamCoverage) -> bigWig -> UCSC track hub.
+# Single-cell mode (sc_enabled): sinto barcode splitting in two stages
+# (split_sc_bam_sinto -> split_sc_bam), then merge_sc_bams + coverage_sc.
+# plot_tracks (plot_enabled) is opt-in in this port.
+# IGV-report rules (make_bed + igv_report, igv_report_enabled) and conda-env
+# export rules (env_export_*, env_export_enabled) are opt-in.
 
 [workflow]
 name = "oxo-flow-genome-tracks"
 version = "1.0.0"
+min_version = "0.36.1"  # tested with oxo-flow 0.36.1 (CI-pinned)
 description = "Genome browser track generation from BAM files — oxo-flow port of epigen/genome_tracks"
 author = "oxo-flow-community"
 
-# Wall-time governance (bench fleet, 2026-12-13): with no declared limit the
-# engine applies its own short per-rule fallback, which killed split_sc_bam
-# mid-run ("Process exceeded time limit", exit -1) while its inline conda
-# env setup stalled against an air-gapped compute node (~6m19s of retries
-# against unreachable conda.anaconda.org; the bench now stages envs via
-# env-prebuild and runs with --skip-env-setup, but an explicit limit keeps
-# the run deterministic instead of riding the engine default). 24h mirrors
-# the oxo-flow-eager port default: fixture-scale rules finish in seconds,
-# live-scale deepTools/igv-reports runs keep ample headroom. Per-rule
-# [rules.resources] time_limit overrides this where a tighter cap fits.
+# Per-rule wall-time limit: without a declared limit the engine applies its
+# own short fallback, which can kill long deepTools/igv-reports runs or inline
+# environment setup. Fixture-scale rules finish in seconds; 24h gives real
+# runs ample headroom. Per-rule [rules.resources] time_limit overrides this.
 [defaults]
 time_limit = "24h"
 
@@ -38,7 +27,7 @@ project_name = "myData"
 result_path = "results"
 sample_annotation = "test/fixtures/annotation.csv"
 bam_dir = "test/fixtures/bams"
-email = "sreichl@cemm.at"
+email = "your.email@example.com"   # UCSC hub contact; replace with your own address
 genome = "mm10"
 # Rule CPU count is appended as `-p {threads}` by coverage/coverage_sc.
 # Upstream's `-p max` ignores the rule's 4-thread allocation and oversubscribes
@@ -106,8 +95,9 @@ igv_report_memory = "8000M"
 # the pinned versions; see README "Fidelity")
 env_export_enabled = false
 
-# track groups: unique values of the 'group' column of the sample annotation
-# (upstream fan-out unit for merging + coverage + hub)
+# Bulk track groups: must match the folder names under bam_dir and the
+# annotation 'group' values. Declared here because oxo-flow does not derive
+# groups from the annotation CSV (which annot_export only copies).
 [[sample_groups]]
 name = "cohort"
 samples = ["untreated", "treated"]
@@ -494,13 +484,13 @@ memory = "1000M"
 # ===========================================================================
 # Ported from upstream workflow/rules/prepare.smk + visualization.smk.
 # The original sc chain (pre-fix single-stage split_sc_bam, plus
-# merge_sc_bams / coverage_sc) ran exit 0 on tx-ubuntu on 2026-08-23
-# (see README "Test" and the site audit docs/about/audits/genome-tracks-2026-08.md).
+# merge_sc_bams / coverage_sc) was exercised end-to-end with real sinto on
+# the fixture data (see docs/verification.md).
 # The two-stage split (split_sc_bam_sinto + split_sc_bam) that fixes
 # the concurrent-sinto race has been validate/lint/dry-run/debug verified
-# (oxo-flow 0.35.1/0.36.1) and executed with deterministic stubs/fixtures in
-# test/run_rules.py, but not yet live-run with real sinto — do not claim it
-# live. The IGV rules (make_bed + igv_report) remain DRAFT — the igv-reports
+# and executed with deterministic stubs/fixtures in test/run_rules.py, but
+# not yet run with real sinto — do not claim it has been.
+# The IGV rules (make_bed + igv_report) remain DRAFT — the igv-reports
 # conda env has not been built yet (shell tested with a create_report stub in
 # test/run_rules.py). The sc rules are gated on config.sc_enabled, the IGV
 # rules on config.igv_report_enabled — with the fixture defaults only the sc
@@ -1001,9 +991,9 @@ conda = "envs/igv_reports.yaml"
 # — the checked-in envs/*.yaml serve the same reproducibility role. Each
 # rule exports its OWN activated env (the upstream shell `conda env export`
 # verbatim — inside the engine's `conda run -n <env>` wrapper this exports
-# exactly that env, verified live with conda 26.1.1), and the engine
+# exactly that env, exercised with conda 26.1.1), and the engine
 # guarantees the env exists before the rule runs. Requires the conda runtime
-# (already a port requirement); DRAFT — not yet live-run with the real envs.
+# (already a port requirement); DRAFT — not yet run with the real envs.
 
 # document the exact resolved pygenometracks environment
 [[rules]]
