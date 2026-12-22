@@ -197,6 +197,62 @@ class TestAnnotateGenes(unittest.TestCase):
         self.assertNotIn("expected at least 4 BED columns", mut_proc.stderr)
         self.assertNotEqual(mut_proc.returncode, 0)
 
+    def test_region_pair_contract_and_documented_lookup(self):
+        # gene_list uses chr:start-end; annotate writes chr-start-end; plot_tracks
+        # looks up pair_id literally in the generated annotation table.
+        out = self.tmp / "region-contract.tsv"
+        nf = self.tmp / "region-contract-notfound.csv"
+        region_list = self.tmp / "region_genes.csv"
+        region_list.write_text("gene_region,ymax\nchr1:1000-2000,0\n")
+        proc = run([PY, str(SCRIPTS / "annotate_genes.py"),
+                    "--gene-list", str(region_list),
+                    "--genome-bed", str(self.plain_bed),
+                    "--base-buffer", "2000", "--out", str(out),
+                    "--not-found-out", str(nf)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out.read_text(),
+                         "chr1-1000-2000\tchr1\t1000\t2000\t1\t0\n")
+        self.assertFalse(nf.exists())
+        # Same awk lookup as plot_tracks: annotation name matches pair_id.
+        found = run(["awk", "-F", "\t", "$1==g", "g=chr1-1000-2000", str(out)])
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn("chr1-1000-2000\tchr1\t1000\t2000\t1\t0", found.stdout)
+        # A colon-form pair_id does not match the rewritten annotation name.
+        colon = run(["awk", "-F", "\t", "$1==g", "g=chr1:1000-2000", str(out)])
+        self.assertEqual(colon.returncode, 0, colon.stderr)
+        self.assertEqual(colon.stdout, "")
+        # Hyphen-form gene_list input is treated as a gene symbol, not a region.
+        bad_list = self.tmp / "hyphen_genes.csv"
+        bad_list.write_text("gene_region,ymax\nchr1-1000-2000,0\n")
+        bad_out = self.tmp / "hyphen.tsv"
+        bad_nf = self.tmp / "hyphen-notfound.csv"
+        proc_bad = run([PY, str(SCRIPTS / "annotate_genes.py"),
+                        "--gene-list", str(bad_list),
+                        "--genome-bed", str(self.plain_bed),
+                        "--base-buffer", "2000", "--out", str(bad_out),
+                        "--not-found-out", str(bad_nf)])
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("none of the 1 gene list entries were found", proc_bad.stderr)
+        self.assertEqual(bad_nf.read_text(), "chr1-1000-2000\n")
+        self.assertFalse(bad_out.exists())
+
+    def test_fixture_pairs_match_generated_annotation_names(self):
+        out = self.tmp / "fixture-pairs.tsv"
+        nf = self.tmp / "fixture-pairs-notfound.csv"
+        proc = run([PY, str(SCRIPTS / "annotate_genes.py"),
+                    "--gene-list", str(ROOT / "test/fixtures/genes.csv"),
+                    "--genome-bed", str(ROOT / "test/fixtures/genome_bed/ref.bed.gz"),
+                    "--base-buffer", "2000", "--out", str(out),
+                    "--not-found-out", str(nf)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        names = [line.split("\t")[0] for line in out.read_text().splitlines()]
+        wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
+        pairs = [p["pair_id"] for p in wf.get("pairs", [])]
+        self.assertEqual(sorted(pairs), sorted(names))
+        self.assertIn("chr1-1000-2000", names)
+        self.assertIn("Tmem26", names)
+        self.assertFalse(nf.exists())
+
 
 class TestUcscHub(unittest.TestCase):
     def setUp(self):
@@ -813,6 +869,154 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
         self.assertIn({"pair_id": "Tmem26", "experiment": "Tmem26"}, wf["pairs"])
         self.assertIn({"pair_id": "chr1-1000-2000", "experiment": "chr1-1000-2000"},
                       wf["pairs"])
+
+
+class TestDocumentedContracts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.readme = (ROOT / "README.md").read_text()
+        cls.readme_flat = " ".join(cls.readme.split())
+        cls.runtime_flat = " ".join(
+            (ROOT / "docs" / "runtime-samples.md").read_text().split())
+        cls.fidelity_flat = " ".join(
+            (ROOT / "docs" / "fidelity.md").read_text().split())
+        cls.script_linking_flat = " ".join(
+            (ROOT / "docs" / "script-linking.md").read_text().split())
+        cls.verification_flat = " ".join(
+            (ROOT / "docs" / "verification.md").read_text().split())
+        cls.workflow_text = (ROOT / "main.oxoflow").read_text()
+        cls.workflow_flat = " ".join(cls.workflow_text.split())
+        cls.wf = tomllib.loads(cls.workflow_text)
+
+    def test_region_pair_contract_guards_docs(self):
+        self.assertNotIn("gene_region` values must match the `[[pairs]]` `pair_id`s",
+                         self.readme_flat)
+        self.assertNotIn("pair IDs must exist in `gene_list` and the genome BED",
+                         self.readme_flat)
+        self.assertNotIn("pair_id` must appear in `gene_list`", self.runtime_flat)
+        self.assertIn("`:` replaced by `-`", self.readme_flat)
+        self.assertIn("`chr1:1000-2000`", self.readme_flat)
+        self.assertIn("`chr1-1000-2000`", self.readme_flat)
+        self.assertIn("chr1-1000-2000", self.runtime_flat)
+        self.assertNotIn("pair_id must appear in gene_list", self.workflow_flat)
+
+    def test_no_sc_documented_path_keeps_values_declarations(self):
+        self.assertNotIn("remove/ignore the sc `[[values]]`", self.readme_flat)
+        self.assertNotIn("ensure no `[[values]]`", self.readme_flat)
+        self.assertIn("leave the `[[values]]` `sc_sample`/`sc_group` blocks in place",
+                      self.readme_flat)
+        self.assertIn("keep the `[[values]]`", self.runtime_flat)
+        rules = {r["name"]: r for r in self.wf["rules"]}
+        for name in ("split_sc_bam_sinto", "split_sc_bam", "merge_sc_bams", "coverage_sc"):
+            self.assertEqual(rules[name].get("when"), "config.sc_enabled", name)
+
+    def test_config_export_docs_static_defaults(self):
+        self.assertNotIn("runtime-effective config (incl. CLI overrides)", self.readme_flat)
+        self.assertNotIn("for the runtime parameters", self.readme_flat)
+        self.assertIn("JSON dump of the workflow file's static `[config]` table",
+                      self.readme_flat)
+        self.assertIn("CLI `--arg`/positional overrides are not written into it",
+                      self.readme_flat)
+        self.assertIn("dumps the workflow file's static `[config]` table as JSON",
+                      self.fidelity_flat)
+
+    def test_genes_not_found_and_hub_access_docs(self):
+        self.assertIn(
+            "`genes_not_found.csv` is written only when requested gene symbols are "
+            "missing from `genome_bed`", self.readme_flat)
+        tree_line = next(line for line in self.readme.splitlines()
+                         if line.startswith("├── genes_not_found.csv"))
+        self.assertIn("CONDITIONAL", tree_line)
+        self.assertIn("absent when all resolve", tree_line)
+        self.assertIn("it lists only missing gene symbols, never regions", self.readme_flat)
+        self.assertIn("serve `results/genome_tracks/bigWigs/` over HTTP(S)",
+                      self.readme_flat)
+        self.assertNotIn("point the browser at that file", self.readme_flat)
+
+    def test_compute_resource_summary_matches_workflow(self):
+        rules = {r["name"]: r for r in self.wf["rules"]}
+        groups = {}
+        for name, rule in rules.items():
+            res = rule.get("resources", {})
+            groups.setdefault((res.get("threads"), res.get("memory")), []).append(name)
+        expected = {
+            (4, "4000M"): {"merge_bams", "coverage", "split_sc_bam_sinto",
+                           "merge_sc_bams", "coverage_sc"},
+            (1, "4000M"): {"annotate_genes", "plot_tracks",
+                           "env_export_pygenometracks", "env_export_sinto",
+                           "env_export_igv_reports"},
+            (1, "1000M"): {"validate_bulk_samples", "ucsc_hub", "annot_export",
+                           "gene_list_export", "config_export", "split_sc_bam",
+                           "make_bed"},
+            (1, "8000M"): {"igv_report"},
+        }
+        self.assertEqual({k: set(v) for k, v in groups.items()}, expected)
+        self.assertNotIn("`split_sc_bam` and helper rules use 1 CPU / 1000 MB",
+                         self.readme_flat)
+        self.assertIn(
+            "`annotate_genes`, `plot_tracks` and the `env_export_*` rules use 1 CPU / "
+            "4000 MB", self.readme_flat)
+        self.assertIn("`make_bed`) use 1 CPU / 1000 MB", self.readme_flat)
+        meta = json.loads((ROOT / "metadata.json").read_text())
+        reqs = " ".join(meta["installation"]["requirements"])
+        self.assertIn(
+            "annotate_genes, plot_tracks and env_export_pygenometracks/sinto/"
+            "igv_reports 1 CPU / 4000 MB", reqs)
+        self.assertNotIn(
+            "helper rules and the per-group split_sc_bam publisher need 1 CPU / 1 GB",
+            reqs)
+
+    def test_extra_sample_groups_warning_and_docs(self):
+        self.assertIn("expand over **every** `[[sample_groups]]` entry", self.readme_flat)
+        self.assertIn("get merged BAMs and coverage bigWigs only", self.readme_flat)
+        self.assertIn("omitted from the hub and plots", self.readme_flat)
+        self.assertIn("derived from the `cohort` `[[sample_groups]]` entry",
+                      self.readme_flat)
+        self.assertNotIn("keep `config.samples_cohort`/`sc_groups` inputs in sync",
+                         self.readme_flat)
+        self.assertIn("per `[[sample_groups]]` entry", self.fidelity_flat)
+        self.assertNotIn("per annotation group", self.fidelity_flat)
+
+    def test_samples_cohort_override_warning_and_derived_default(self):
+        self.assertNotIn("not a user-editable key", self.readme_flat)
+        self.assertIn("derived from the `cohort` `[[sample_groups]]` entry",
+                      self.readme_flat)
+        self.assertIn(
+            "do not set or override `samples_cohort` in `[config]` or on the "
+            "command line", self.readme_flat)
+        self.assertIn("silently desynchronizing", self.readme_flat)
+        self.assertIn("Do not set or override `samples_cohort`",
+                      self.runtime_flat)
+        self.assertIn("silently desynchronizing", self.runtime_flat)
+        self.assertIn("do not override it", self.fidelity_flat)
+        self.assertNotIn("samples_cohort", self.wf["config"],
+                         "samples_cohort must stay engine-derived by default")
+        rules = {r["name"]: r for r in self.wf["rules"]}
+        for name in ("plot_tracks", "ucsc_hub", "igv_report"):
+            refs = [v for e in rules[name]["expand_inputs"]
+                    for v in e["variables"].values()]
+            self.assertIn("config.samples_cohort", refs, name)
+        for name in ("merge_bams", "coverage"):
+            inputs = " ".join(rules[name].get("input", []))
+            self.assertNotIn("samples_cohort", inputs, name)
+        self.assertNotIn("not a user-editable key", self.workflow_flat)
+
+    def test_pointer_and_wording_cleanups(self):
+        self.assertNotIn("Full pin and environment details are in", self.readme_flat)
+        self.assertNotIn("environment-pin details are in", self.readme_flat)
+        self.assertIn("`envs/*-pip-lock.txt`", self.readme_flat)
+        self.assertIn("seaborn 0.12.2", self.readme_flat)
+        self.assertNotIn("and helper rules declare", self.script_linking_flat)
+        self.assertIn(
+            "rules that call `export_config.py` declare `main.oxoflow` and "
+            "`scripts/export_config.py`", self.script_linking_flat)
+        self.assertIn("default bulk path", self.verification_flat)
+        self.assertIn("`merge_bams` → `coverage` → `annotate_genes` → `ucsc_hub`",
+                      self.verification_flat)
+        self.assertNotIn("executed in test/run_rules.py with a gtracks stub",
+                         self.workflow_flat)
+        self.assertNotIn("do not claim it has been", self.workflow_text)
+        self.assertNotIn(", live)", self.workflow_flat)
 
 
 if __name__ == "__main__":

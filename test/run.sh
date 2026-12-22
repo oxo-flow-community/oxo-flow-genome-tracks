@@ -15,6 +15,18 @@ rule_block() {
   ' "$2"
 }
 
+# Stage a complete own-data workflow directory. oxo-flow >= 0.38 resolves
+# declared env/script/fixture inputs relative to the workflow file directory,
+# so temp workflow copies need envs/, scripts/, test/ and main.oxoflow beside
+# the workflow file (like a real clone).
+stage_workdir() {
+  local dir=$1
+  mkdir -p "$dir"
+  ln -s "$PWD/scripts" "$dir/scripts"
+  ln -s "$PWD/test" "$dir/test"
+  ln -s "$PWD/envs" "$dir/envs"
+}
+
 # The suite asserts `[run` plan states, but oxo-flow's freshness gate skips a
 # rule when its complete output set already exists on disk. results/ is
 # gitignored, so leftovers from a previous live run silently flip those
@@ -81,6 +93,13 @@ if grep -q "workflow-level inputs missing" "$TMPOXO/dryrun-full.txt"; then
   echo "workflow-level missing inputs on default plan"; exit 1
 fi
 
+echo "==> dry-run: samples_cohort override is accepted but desyncs track consumers (documented warning)"
+"$OXO" dry-run main.oxoflow plot_enabled=true samples_cohort=baz > "$TMPOXO/cohort-override.txt" 2>&1
+grep -q "merge_bams_cohort_treated" "$TMPOXO/cohort-override.txt" || { echo "bulk merge fan-out changed under samples_cohort override"; exit 1; }
+grep -q "merge_bams_cohort_untreated" "$TMPOXO/cohort-override.txt" || { echo "bulk merge fan-out changed under samples_cohort override"; exit 1; }
+grep -q "results/genome_tracks/bigWigs/baz.bw" "$TMPOXO/cohort-override.txt" || { echo "samples_cohort override no longer switches track bigWig inputs"; exit 1; }
+grep -q "results/genome_tracks/merged_bams/baz.bam" "$TMPOXO/cohort-override.txt" || { echo "samples_cohort override no longer switches igv track inputs"; exit 1; }
+
 echo "==> dry-run: single-cell path active (fixture default sc_enabled = true)"
 for inst in split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
             split_sc_bam_sc_sample_sc1_sc_group_g1 split_sc_bam_sc_sample_sc1_sc_group_g2 \
@@ -104,6 +123,62 @@ if grep -E 'split_sc_bam|merge_sc_bams|coverage_sc' "$TMPOXO/nosc.txt" | grep -q
 fi
 if grep -qE '^\s+input .*: .*/(g1|g2)\.(bw|bam)' "$TMPOXO/nosc.txt"; then
   echo "track consumers still require sc inputs with sc_enabled=false sc_groups="; exit 1
+fi
+
+echo "==> own-data no-sc path validates/plans with kept [[values]] (sc_enabled=false, sc_groups=, sc_samples=)"
+NOSC_DIR="$TMPOXO/nosc-own"
+stage_workdir "$NOSC_DIR"
+NOSC_WF="$NOSC_DIR/main.oxoflow"
+python3 - "$NOSC_WF" <<'PY'
+import sys
+src = open("main.oxoflow").read()
+for old, new in (
+        ("sc_enabled = true", "sc_enabled = false"),
+        ('sc_groups = "g1,g2"', 'sc_groups = ""'),
+        ('sc_samples = "sc1,sc2"', 'sc_samples = ""')):
+    assert old in src, old
+    src = src.replace(old, new, 1)
+assert 'name = "sc_sample"' in src and 'name = "sc_group"' in src
+open(sys.argv[1], "w").write(src)
+PY
+"$OXO" validate "$NOSC_WF" > "$TMPOXO/nosc-own-validate.txt" 2>&1
+"$OXO" dry-run "$NOSC_WF" > "$TMPOXO/nosc-own-dryrun.txt" 2>&1
+if grep -q "workflow-level inputs missing" "$TMPOXO/nosc-own-dryrun.txt"; then
+  echo "own-data no-sc plan has missing staged workflow inputs"; exit 1
+fi
+for inst in split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
+            split_sc_bam_sc_sample_sc1_sc_group_g1 split_sc_bam_sc_sample_sc1_sc_group_g2 \
+            split_sc_bam_sc_sample_sc2_sc_group_g1 split_sc_bam_sc_sample_sc2_sc_group_g2 \
+            merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
+            coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  grep -q "$inst  \[skip: when condition false\]" "$TMPOXO/nosc-own-dryrun.txt" || { echo "$inst not skipped in own-data no-sc plan"; exit 1; }
+done
+if grep -E 'split_sc_bam|merge_sc_bams|coverage_sc' "$TMPOXO/nosc-own-dryrun.txt" | grep -q '\[run:'; then
+  echo "own-data no-sc plan still runs an sc rule"; exit 1
+fi
+if grep -qE '^\s+input .*: .*/(g1|g2)\.(bw|bam)' "$TMPOXO/nosc-own-dryrun.txt"; then
+  echo "own-data no-sc plan still requires sc inputs"; exit 1
+fi
+# Negative guard: deleting the [[values]] blocks (the old README advice) fails
+# validate with E003, which is why the guide says to keep them in place.
+NOSC_BAD_DIR="$TMPOXO/nosc-removed-values"
+stage_workdir "$NOSC_BAD_DIR"
+NOSC_BAD="$NOSC_BAD_DIR/main.oxoflow"
+python3 - "$NOSC_WF" "$NOSC_BAD" <<'PY'
+import re
+import sys
+src = open(sys.argv[1]).read()
+for name in ("sc_sample", "sc_group"):
+    src, n = re.subn(r'\[\[values\]\]\nname = "%s"\nvalues = \[[^\]]*\]\n\n' % name, '', src)
+    assert n == 1, name
+open(sys.argv[2], "w").write(src)
+PY
+if "$OXO" validate "$NOSC_BAD" > "$TMPOXO/nosc-removed-values.txt" 2>&1; then
+  echo "removing [[values]] unexpectedly passed validation"; exit 1
+fi
+grep -q "E003" "$TMPOXO/nosc-removed-values.txt" || { echo "removing [[values]] did not report E003"; exit 1; }
+if grep -q "E019" "$TMPOXO/nosc-removed-values.txt"; then
+  echo "removed-[[values]] validation hit missing staged env files (E019)"; exit 1
 fi
 
 echo "==> dry-run: plot_tracks opt-in (plot_enabled=true) runs both gene + region pairs"
@@ -147,6 +222,56 @@ fi
 echo "==> dry-run: env_export path opt-in (env_export_enabled = true, -t env_export_pygenometracks)"
 "$OXO" dry-run main.oxoflow -t env_export_pygenometracks env_export_enabled=true > "$TMPOXO/env-dryrun.txt" 2>&1
 grep -q "env_export_pygenometracks  \[run:" "$TMPOXO/env-dryrun.txt" || { echo "env_export_pygenometracks not in env run"; exit 1; }
+
+echo "==> own-data config_export with CLI overrides exports static [config] defaults"
+OWN_DATA="$TMPOXO/own-data"
+stage_workdir "$OWN_DATA"
+cp main.oxoflow "$OWN_DATA/main.oxoflow"
+"$OXO" run "$OWN_DATA/main.oxoflow" --workdir "$OWN_DATA" --skip-env-setup \
+  -t config_export --arg project_name=myName --arg email=override@example.org \
+  > "$TMPOXO/config-override-run.txt" 2>&1
+python3 - "$OWN_DATA/results/genome_tracks/configs/myName_config.yaml" <<'PY'
+import json
+import sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg["project_name"] == "myData", cfg["project_name"]
+assert cfg["email"] == "your.email@example.com", cfg["email"]
+assert cfg["result_path"] == "results", cfg["result_path"]
+PY
+
+echo "==> debug: extra [[sample_groups]] entries merge/cover but stay out of hub/plots/IGV"
+EXTRA_DIR="$TMPOXO/extra-groups"
+stage_workdir "$EXTRA_DIR"
+EXTRA_WF="$EXTRA_DIR/main.oxoflow"
+python3 - "$EXTRA_WF" <<'PY'
+import sys
+src = open("main.oxoflow").read()
+marker = '[[values]]\nname = "sc_sample"'
+assert marker in src
+src = src.replace(marker, '[[sample_groups]]\nname = "batch"\nsamples = ["batchA"]\n\n' + marker, 1)
+src = src.replace('plot_enabled = false', 'plot_enabled = true', 1)
+src = src.replace('igv_report_enabled = false', 'igv_report_enabled = true', 1)
+open(sys.argv[1], "w").write(src)
+PY
+"$OXO" validate "$EXTRA_WF" > "$TMPOXO/extra-validate.txt" 2>&1
+"$OXO" debug "$EXTRA_WF" > "$TMPOXO/extra-debug.txt" 2>&1
+grep -q "── Rule: merge_bams_batch_batchA " "$TMPOXO/extra-debug.txt" || { echo "extra group not merged"; exit 1; }
+grep -q "── Rule: coverage_batch_batchA " "$TMPOXO/extra-debug.txt" || { echo "extra group not covered"; exit 1; }
+for r in ucsc_hub plot_tracks_Tmem26 igv_report; do
+  block=$(rule_block "$r" "$TMPOXO/extra-debug.txt")
+  if [ -z "$block" ]; then echo "$r missing from debug output"; exit 1; fi
+  case "$r" in
+    igv_report)
+      printf '%s\n' "$block" | grep -F >/dev/null 'results/genome_tracks/merged_bams/untreated.bam results/genome_tracks/merged_bams/treated.bam results/genome_tracks/merged_bams/g1.bam results/genome_tracks/merged_bams/g2.bam' || { echo "$r track inputs changed"; exit 1; }
+      ;;
+    *)
+      printf '%s\n' "$block" | grep -F >/dev/null '"untreated,treated" "g1,g2"' || { echo "$r track groups changed"; exit 1; }
+      ;;
+  esac
+  if printf '%s\n' "$block" | grep -v 'Dependencies:' | grep -F >/dev/null 'batchA'; then
+    echo "$r includes extra [[sample_groups]] entry"; exit 1
+  fi
+done
 
 echo "==> debug: expanded commands contain no literal {wildcards}"
 "$OXO" debug main.oxoflow > "$TMPOXO/debug.txt" 2>&1
