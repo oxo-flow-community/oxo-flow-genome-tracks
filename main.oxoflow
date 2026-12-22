@@ -47,7 +47,12 @@ track_colors = "untreated=#800080,treated=#00FFFF"
 # config.samples_list is derived and re-consolidated from [[sample_groups]]
 # and [[pairs]], so it ALSO contains gene/region pair IDs (which have no
 # coverage BAM/bigWig). Track consumers therefore use the group
-# variables directly and never config.samples_list. When sc_enabled = false,
+# variables directly and never config.samples_list. config.samples_cohort is
+# derived from the `cohort` [[sample_groups]] entry by default: do not set or
+# override `samples_cohort` in [config] or via --arg/positional — the engine
+# accepts it, but bulk merge_bams/coverage still expand over [[sample_groups]],
+# silently desynchronizing track consumers from bulk outputs. Edit the
+# `cohort` entry instead. When sc_enabled = false,
 # clear sc_groups as well (e.g. `sc_groups=`) so track consumers do not wait
 # for single-cell bigWigs/BAMs that the disabled sc rules never produce.
 # Empty default for the engine-derived config.pairs_list (populated from

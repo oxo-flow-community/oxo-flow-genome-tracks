@@ -18,6 +18,13 @@ filters can add/select bulk samples. Track consumers (`plot_tracks`,
 `ucsc_hub`, `igv_report`) therefore expand over `config.samples_cohort` and
 `config.sc_groups`, never `config.samples_list`.
 
+`config.samples_cohort` is derived from the `cohort` `[[sample_groups]]` entry
+by default. Do not set or override `samples_cohort` in `[config]` or on the
+command line: the engine accepts the override, but bulk `merge_bams`/`coverage`
+still fan out over `[[sample_groups]]`, silently desynchronizing track
+consumers (`bigWigs/`/`merged_bams/` names) from bulk outputs. Edit the
+`cohort` entry instead.
+
 ## Guards
 
 - `validate_bulk_samples` runs per selected bulk sample (including runtime
@@ -49,9 +56,9 @@ filters can add/select bulk samples. Track consumers (`plot_tracks`,
   validation with E003.
 - Bulk `{sample}` rules expand over **every** `[[sample_groups]]` entry, not
   only `cohort`; track consumers (`ucsc_hub`, `plot_tracks`, `igv_report`)
-  expand only over `config.samples_cohort` (the `cohort` entry) +
-  `config.sc_groups`, so extra `[[sample_groups]]` entries are merged and
-  covered but omitted from the hub and plots.
+  expand only over `config.samples_cohort` (derived from the `cohort` entry;
+  do not override it) + `config.sc_groups`, so extra `[[sample_groups]]`
+  entries are merged and covered but omitted from the hub and plots.
 - `export_config.py` also provides `--bulk-samples WORKFLOW` and
   `--sc-group-names WORKFLOW`, and falls back to an embedded stdlib TOML reader
   on Python < 3.11.

@@ -977,6 +977,30 @@ class TestDocumentedContracts(unittest.TestCase):
         self.assertIn("per `[[sample_groups]]` entry", self.fidelity_flat)
         self.assertNotIn("per annotation group", self.fidelity_flat)
 
+    def test_samples_cohort_override_warning_and_derived_default(self):
+        self.assertNotIn("not a user-editable key", self.readme_flat)
+        self.assertIn("derived from the `cohort` `[[sample_groups]]` entry",
+                      self.readme_flat)
+        self.assertIn(
+            "do not set or override `samples_cohort` in `[config]` or on the "
+            "command line", self.readme_flat)
+        self.assertIn("silently desynchronizing", self.readme_flat)
+        self.assertIn("Do not set or override `samples_cohort`",
+                      self.runtime_flat)
+        self.assertIn("silently desynchronizing", self.runtime_flat)
+        self.assertIn("do not override it", self.fidelity_flat)
+        self.assertNotIn("samples_cohort", self.wf["config"],
+                         "samples_cohort must stay engine-derived by default")
+        rules = {r["name"]: r for r in self.wf["rules"]}
+        for name in ("plot_tracks", "ucsc_hub", "igv_report"):
+            refs = [v for e in rules[name]["expand_inputs"]
+                    for v in e["variables"].values()]
+            self.assertIn("config.samples_cohort", refs, name)
+        for name in ("merge_bams", "coverage"):
+            inputs = " ".join(rules[name].get("input", []))
+            self.assertNotIn("samples_cohort", inputs, name)
+        self.assertNotIn("not a user-editable key", self.workflow_flat)
+
     def test_pointer_and_wording_cleanups(self):
         self.assertNotIn("Full pin and environment details are in", self.readme_flat)
         self.assertNotIn("environment-pin details are in", self.readme_flat)

@@ -35,7 +35,9 @@ index comma-joined config lists), `sc_groups` (single-cell track groups),
 off — upstream runs `env_export` in `rule all`; the checked-in `envs/*.yaml`
 serve the same reproducibility role, so the port keeps the default graph
 unchanged). Group fan-out uses `[[sample_groups]]` (one `{sample}` per
-`[[sample_groups]]` entry; `cohort` yields `config.samples_cohort`; bulk
+`[[sample_groups]]` entry; `cohort` yields `config.samples_cohort` by default
+— do not override it in `[config]`/CLI (bulk rules still use
+`[[sample_groups]]`, so an override desynchronizes track consumers); bulk
 rules run for every entry, while `ucsc_hub`/`plot_tracks`/`igv_report` use
 only the `cohort` entry + `config.sc_groups`) + `[[values]]`
 `sc_sample` × `sc_group` (`config.sc_groups`); gene/region fan-out uses

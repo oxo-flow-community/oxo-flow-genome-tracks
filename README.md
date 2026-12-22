@@ -191,7 +191,9 @@ oxo-flow run main.oxoflow -t env_export_pygenometracks env_export_enabled=true
      `ucsc_hub`, `plot_tracks` and `igv_report` expand only over the `cohort`
      entry (`config.samples_cohort`) plus `config.sc_groups`. Put every group
      you want in the hub/plots in `cohort`; extra `[[sample_groups]]` entries
-     get merged BAMs and coverage bigWigs only.
+     get merged BAMs and coverage bigWigs only. `config.samples_cohort` is
+     derived from the `cohort` entry; do not set or override `samples_cohort`
+     itself (edit the `cohort` entry instead; see below).
    - If you have no single-cell data, set `sc_enabled = false` and clear
      `sc_groups = ""` (optionally clear `sc_samples = ""`), but **leave the
      `[[values]]` `sc_sample`/`sc_group` blocks in place**: the sc rules are
@@ -264,7 +266,13 @@ expands bulk `{sample}` rules over **every** `[[sample_groups]]` entry, while
 track consumers (`ucsc_hub`, `plot_tracks`, `igv_report`) expand only over
 `config.samples_cohort` (the `cohort` entry) + `config.sc_groups`; extra
 `[[sample_groups]]` entries therefore produce `merged_bams/` and `bigWigs/`
-only and are omitted from the hub and plots. Keep the annotation CSV,
+only and are omitted from the hub and plots. `config.samples_cohort` is
+derived from the `cohort` `[[sample_groups]]` entry by default; **do not set
+or override `samples_cohort` in `[config]` or on the command line**. The
+engine accepts such an override, but bulk `merge_bams`/`coverage` still fan
+out over `[[sample_groups]]`, silently desynchronizing track consumers
+(`bigWigs/`/`merged_bams/` names) from the bulk outputs; edit the `cohort`
+entry instead. Keep the annotation CSV,
 gene list, genome BED, metadata TSVs and BAMs in sync with these tables and
 `bam_dir`. The engine's derived `config.samples_list` also contains pair IDs,
 so track consumers expand over `config.samples_cohort` and
@@ -334,7 +342,7 @@ sinto/conda environments. Status history and remaining real-tool scope are in
 | Symptom | Cause / fix |
 |---|---|
 | `merge_bams` finds no inputs / missing BAMs | Put BAMs in `<bam_dir>/<group>/*.bam`; `[[sample_groups]]` `samples` must equal the group folder names in `bam_dir`. |
-| Adding rows/groups to `annotation.csv` does nothing | Expected: the annotation CSV is documentation only. Edit `[[sample_groups]]` (bulk), `[[values]]` (sc) and `[[pairs]]` (plots) in `main.oxoflow`; `config.samples_cohort` is derived from the `cohort` `[[sample_groups]]` entry (not a user-editable key), so keep the `[[sample_groups]]`, `[[values]]` and `sc_groups` declarations in sync. |
+| Adding rows/groups to `annotation.csv` does nothing | Expected: the annotation CSV is documentation only. Edit `[[sample_groups]]` (bulk), `[[values]]` (sc) and `[[pairs]]` (plots) in `main.oxoflow`. `config.samples_cohort` is derived from the `cohort` `[[sample_groups]]` entry by default: **do not set or override `samples_cohort` in `[config]` or on the command line** — the engine accepts it, but bulk `merge_bams`/`coverage` still fan out over `[[sample_groups]]`, silently desynchronizing track consumers (`ucsc_hub`/`plot_tracks`/`igv_report`) from bulk outputs. Edit the `cohort` entry instead, and keep `[[sample_groups]]`, `[[values]]` and `sc_groups` in sync. |
 | `plot_tracks` / `tracks/*.pdf` missing | `plot_enabled` is `false` by default in this port. Run with `plot_enabled=true` (and `-t plot_tracks`). Each `[[pairs]]` `pair_id` must equal the annotation name from `gene_list`: a gene symbol present in `genome_bed`, or a region `chr:start-end` with `:` replaced by `-` (e.g. `chr1-1000-2000` for `chr1:1000-2000`); region IDs are not looked up in the BED and need not appear literally in `gene_list`. |
 | Single-cell rules run or fail when you have no sc data | Set `sc_enabled = false` and `sc_groups = ""` (optionally `sc_samples = ""`); **leave the `[[values]]` `sc_sample`/`sc_group` blocks in place** — the rules are gated off, but validation needs those declarations as wildcard sources (removing them fails with E003). |
 | `single-cell group collides` / pair ID ambiguity errors | Bulk and single-cell group names must be disjoint, and pair IDs must not equal group names. The guards fail closed before touching shared outputs; rename the group/pair. |
