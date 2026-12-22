@@ -14,7 +14,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    sys.exit("test/test_export_config_toml.py needs Python 3.11+ (stdlib "
+             "tomllib) as its differential reference; the workflow helpers "
+             "themselves support Python 3.8+ - see README 'Test'.")
 import unittest
 from pathlib import Path
 

@@ -8,7 +8,9 @@ Upstream (workflow/Snakefile + workflow/rules/common.smk):
                     (clamped at 0), count isoforms. A gene name that occurs on
                     multiple chromosomes is rejected as ambiguous rather than
                     merging loci across chromosomes.
-  * parse_region(): for "chr:start-end" entries take the coordinates verbatim,
+  * parse_region(): for "contig:start-end" entries take the coordinates
+                    verbatim (any contig name without ':' or whitespace:
+                    chrM, chrUn_*, alternate/random contigs, ...),
                     count = 1 (no BED lookup, no base_buffer).
   * genes not found in the BED are dropped and written to
                     {result_path}/genes_not_found.csv (written only when some
@@ -39,7 +41,9 @@ import os
 import re
 import sys
 
-REGION_RE = re.compile(r"^chr[0-9XY]+:([0-9]+)-([0-9]+)$")
+# Any contig name without ':' or whitespace is accepted (chrM, chrUn_*,
+# alternate/random contigs, "1" ...), followed by start-end coordinates.
+REGION_RE = re.compile(r"^[^:\s]+:([0-9]+)-([0-9]+)$")
 
 
 class BedFormatError(ValueError):

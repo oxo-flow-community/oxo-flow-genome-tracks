@@ -95,7 +95,9 @@ and `results/` are relative to the working directory by default.
   copy to reflect your run).
 - **Gene list CSV** (`gene_list`, default `test/fixtures/genes.csv`) with
   columns `gene_region,ymax`: one gene symbol or `chr:start-end` region per
-  row; `ymax` sets the optional `--max` axis cap (use `0` for no cap).
+  row; `ymax` sets the optional `--max` axis cap (use `0` for no cap). Any
+  contig name without `:` or whitespace works (`chrM:1-100`, `chrUn_*`,
+  alternate/random contigs), not just `chr[1-9XY]`.
   `annotate_genes` writes each resolved target's name with `:` replaced by
   `-` (e.g. `chr1:1000-2000` becomes `chr1-1000-2000`); for plotting, every
   `[[pairs]]` `pair_id` must equal that annotation name (for a gene, the gene
@@ -119,7 +121,11 @@ and `results/` are relative to the working directory by default.
   `sc_groups = ""` (and optionally `sc_samples = ""`), and **keep** the
   `[[values]]` `sc_sample`/`sc_group` blocks: the sc rules are gated off, but
   validation needs those declarations as wildcard sources (removing them
-  fails with E003). Single-cell group names must be disjoint from bulk group names
+  fails with E003). With `sc_groups` cleared, validate/dry-run log one benign
+  `WARN expand_inputs pattern contributed zero inputs` line per track
+  consumer (`plot_tracks_*`, `ucsc_hub`, `igv_report`) — exit status and the
+  plan are unaffected; the warnings disappear once sc groups are configured.
+  Single-cell group names must be disjoint from bulk group names
   (`merged_bams/` and `bigWigs/` are shared namespaces); the guards fail
   closed on collisions before touching shared outputs.
 
@@ -199,6 +205,9 @@ oxo-flow run main.oxoflow -t env_export_pygenometracks env_export_enabled=true
      `[[values]]` `sc_sample`/`sc_group` blocks in place**: the sc rules are
      gated off by `sc_enabled = false`, yet validation needs those declarations
      as wildcard sources for their outputs (removing them fails with E003).
+     The cleared `sc_groups` expand patterns log a benign
+     `WARN expand_inputs pattern contributed zero inputs` line per track
+     consumer during validate/dry-run (exit status and plan unaffected).
      Otherwise update `[[values]] sc_sample`/`sc_group`, `config.sc_samples`,
      `config.sc_groups`, `sc_bam_dir` and `sc_metadata`.
    - `[[pairs]]` `pair_id` selects the gene/region plotted when
@@ -250,7 +259,7 @@ overridden on the command line as `key=value` (or `--arg key=value`).
 | `sc_enabled` | `true` | Single-cell chain gate; set `false` (clear `sc_groups` and optionally `sc_samples`, but keep the `[[values]]` blocks) without single-cell data. |
 | `sc_bam_dir` | `test/fixtures/sc_bams` | Directory of `{sc_id}.bam` single-cell BAMs (each read needs a `CB` tag). |
 | `sc_metadata` | `test/fixtures/sc_metadata` | Directory of `{sc_id}.tsv` barcode→group TSVs (2 columns, no header). |
-| `sc_groups` | `g1,g2` | Comma-separated single-cell track groups (unique TSV column-2 values); disjoint from bulk group names; clear (`sc_groups = ""`) when `sc_enabled=false`. |
+| `sc_groups` | `g1,g2` | Comma-separated single-cell track groups (unique TSV column-2 values); disjoint from bulk group names; clear (`sc_groups = ""`) when `sc_enabled=false` (the empty expand patterns then log a benign `WARN expand_inputs pattern contributed zero inputs` per track consumer; exit 0). |
 | `sc_samples` | `sc1,sc2` | Comma-separated sc sample ids; must match `[[values]] sc_sample` (exact input list for `merge_sc_bams`); may be cleared when `sc_enabled=false`. |
 | `igv_report_enabled` | `false` | Enable `make_bed` + `igv_report` (opt-in; deactivated upstream). |
 | `igv_report_memory` | `"8000M"` | Informational mirror of the rule's fixed 8000 MB (upstream dynamic `max(2 × size, 8000)` not expressible statically). |
@@ -379,6 +388,13 @@ OXO=/path/to/oxo-flow bash test/run.sh
 python3 test/run_rules.py            # executed rule shells with deterministic stubs
 python3 test/engine_workdir_checks.py  # real-engine external --workdir checks
 ```
+
+The `test/` suite itself requires **Python 3.11+** (it uses stdlib `tomllib`
+as its TOML reference; on older interpreters both test files exit with a
+clear message). The workflow helpers themselves support Python 3.8+ —
+`config_export` embeds a fallback TOML reader, and
+`test/test_export_config_toml.py` additionally executes it under a real
+pre-3.11 interpreter when one is available.
 
 `test/run.sh` runs `validate`/`lint`/dry-run/debug checks (including the
 single-cell path, opt-in `plot_tracks`/IGV/`env_export_*` plans, and

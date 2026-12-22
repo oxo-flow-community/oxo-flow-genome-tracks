@@ -9,7 +9,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    sys.exit("test/test_scripts.py needs Python 3.11+ (stdlib tomllib) for "
+             "its TOML reference checks; the workflow helpers themselves "
+             "support Python 3.8+ - see README 'Test'.")
 import unittest
 from pathlib import Path
 
@@ -86,6 +91,47 @@ class TestAnnotateGenes(unittest.TestCase):
             ["Tmem26", "chr1", "98000", "103000", "2", "10"],
         ])
         self.assertFalse(nf.exists(), "empty not-found file should not be created")
+
+    def test_generic_contig_regions_are_verbatim(self):
+        # chrM / chrUn_* / alternate contigs must be taken as verbatim
+        # regions, not misread as gene symbols.
+        gene_list = self.tmp / "generic_contigs.csv"
+        gene_list.write_text(
+            "gene_region,ymax\n"
+            "chrM:1-100,0\n"
+            "chrUn_gl000220:500-900,7\n"
+            "chr1_KI270706v1_random:100-200,0\n"
+            "Tmem26,10\n"
+            "MissingGene,5\n"
+        )
+        proc, out, nf = self.invoke(self.plain_bed, "contigs.tsv",
+                                    gene_list=gene_list)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(out.read_text(), (
+            "chrM-1-100\tchrM\t1\t100\t1\t0\n"
+            "chrUn_gl000220-500-900\tchrUn_gl000220\t500\t900\t1\t7\n"
+            "chr1_KI270706v1_random-100-200\t"
+            "chr1_KI270706v1_random\t100\t200\t1\t0\n"
+            "Tmem26\tchr1\t98000\t103000\t2\t10\n"
+        ))
+        self.assertEqual(nf.read_text(), "MissingGene\n")
+
+        # Mutation: restoring the old chr[0-9XY]-only regex misclassifies
+        # chrM/chrUn/alt regions as gene symbols (they land in not-found).
+        mutated = self.tmp / "mutated_region_re.py"
+        src = (SCRIPTS / "annotate_genes.py").read_text()
+        self.assertIn(r"^[^:\s]+:([0-9]+)-([0-9]+)$", src)
+        mutated.write_text(src.replace(
+            r"^[^:\s]+:([0-9]+)-([0-9]+)$",
+            r"^chr[0-9XY]+:([0-9]+)-([0-9]+)$"))
+        proc_mut, out_mut, nf_mut = self.invoke(
+            self.plain_bed, "contigs-mut.tsv", gene_list=gene_list,
+            script=mutated)
+        self.assertEqual(proc_mut.returncode, 0, proc_mut.stderr)
+        mut_rows = out_mut.read_text().splitlines()
+        self.assertNotIn("chrM-1-100\tchrM\t1\t100\t1\t0", mut_rows)
+        self.assertIn("chrM:1-100", nf_mut.read_text())
+        self.assertIn("chrUn_gl000220:500-900", nf_mut.read_text())
 
     def test_malformed_inputs_fail_with_clear_error(self):
         cases = [
@@ -658,6 +704,13 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
                        "gff2bed 1.0.3", "gtracks 1.12.6", "--require-hashes"):
             self.assertIn(needle, reqs)
         self.assertIn("0.36.1", meta["installation"]["engine"])
+        # Ports declare the UPSTREAM workflow engine (workflow-repo-spec:
+        # nextflow|snakemake for ports; oxo-flow is only for originals).
+        # The oxo-flow runtime requirement lives in installation.engine.
+        self.assertEqual(meta.get("origin"), "port")
+        self.assertEqual(meta.get("engine"), "snakemake")
+        self.assertEqual(meta.get("source", {}).get("repo"),
+                         "epigen/genome_tracks")
         self.assertNotEqual(meta.get("rating"), "live-verified")
         verification = meta.get("verification")
         self.assertIsInstance(verification, dict)
