@@ -1,9 +1,11 @@
 # Declared script inputs and the static linking heuristic
 
 Every shipped rule shell invokes only literal `scripts/...` paths that are
-declared as rule inputs (and helper rules declare `main.oxoflow` and
-`scripts/export_config.py`), so external `--workdir` targeted runs can link
-helpers even inside `$()`. This is verified by `validate`/`lint`, the static
+declared as rule inputs: rules that call `export_config.py` declare
+`main.oxoflow` and `scripts/export_config.py`; the other script rules declare
+their own scripts (`scripts/annotate_genes.py`, `scripts/ucsc_hub.py`).
+External `--workdir` targeted runs can therefore link helpers even inside
+`$()`. This is verified by `validate`/`lint`, the static
 tests, and the real-engine external `--workdir` tests.
 
 `test/test_script_linking.py` is a **defensive static heuristic**, not a

@@ -106,6 +106,52 @@ if grep -qE '^\s+input .*: .*/(g1|g2)\.(bw|bam)' "$TMPOXO/nosc.txt"; then
   echo "track consumers still require sc inputs with sc_enabled=false sc_groups="; exit 1
 fi
 
+echo "==> own-data no-sc path validates/plans with kept [[values]] (sc_enabled=false, sc_groups=, sc_samples=)"
+NOSC_WF="$TMPOXO/nosc-own.oxoflow"
+python3 - "$NOSC_WF" <<'PY'
+import sys
+src = open("main.oxoflow").read()
+for old, new in (
+        ("sc_enabled = true", "sc_enabled = false"),
+        ('sc_groups = "g1,g2"', 'sc_groups = ""'),
+        ('sc_samples = "sc1,sc2"', 'sc_samples = ""')):
+    assert old in src, old
+    src = src.replace(old, new, 1)
+assert 'name = "sc_sample"' in src and 'name = "sc_group"' in src
+open(sys.argv[1], "w").write(src)
+PY
+"$OXO" validate "$NOSC_WF" > "$TMPOXO/nosc-own-validate.txt" 2>&1
+"$OXO" dry-run "$NOSC_WF" > "$TMPOXO/nosc-own-dryrun.txt" 2>&1
+for inst in split_sc_bam_sinto_sc_sample_sc1 split_sc_bam_sinto_sc_sample_sc2 \
+            split_sc_bam_sc_sample_sc1_sc_group_g1 split_sc_bam_sc_sample_sc1_sc_group_g2 \
+            split_sc_bam_sc_sample_sc2_sc_group_g1 split_sc_bam_sc_sample_sc2_sc_group_g2 \
+            merge_sc_bams_sc_group_g1 merge_sc_bams_sc_group_g2 \
+            coverage_sc_sc_group_g1 coverage_sc_sc_group_g2; do
+  grep -q "$inst  \[skip: when condition false\]" "$TMPOXO/nosc-own-dryrun.txt" || { echo "$inst not skipped in own-data no-sc plan"; exit 1; }
+done
+if grep -E 'split_sc_bam|merge_sc_bams|coverage_sc' "$TMPOXO/nosc-own-dryrun.txt" | grep -q '\[run:'; then
+  echo "own-data no-sc plan still runs an sc rule"; exit 1
+fi
+if grep -qE '^\s+input .*: .*/(g1|g2)\.(bw|bam)' "$TMPOXO/nosc-own-dryrun.txt"; then
+  echo "own-data no-sc plan still requires sc inputs"; exit 1
+fi
+# Negative guard: deleting the [[values]] blocks (the old README advice) fails
+# validate with E003, which is why the guide says to keep them in place.
+NOSC_BAD="$TMPOXO/nosc-removed-values.oxoflow"
+python3 - "$NOSC_WF" "$NOSC_BAD" <<'PY'
+import re
+import sys
+src = open(sys.argv[1]).read()
+for name in ("sc_sample", "sc_group"):
+    src, n = re.subn(r'\[\[values\]\]\nname = "%s"\nvalues = \[[^\]]*\]\n\n' % name, '', src)
+    assert n == 1, name
+open(sys.argv[2], "w").write(src)
+PY
+if "$OXO" validate "$NOSC_BAD" > "$TMPOXO/nosc-removed-values.txt" 2>&1; then
+  echo "removing [[values]] unexpectedly passed validation"; exit 1
+fi
+grep -q "E003" "$TMPOXO/nosc-removed-values.txt" || { echo "removing [[values]] did not report E003"; exit 1; }
+
 echo "==> dry-run: plot_tracks opt-in (plot_enabled=true) runs both gene + region pairs"
 "$OXO" dry-run main.oxoflow plot_enabled=true > "$TMPOXO/plot-dryrun.txt" 2>&1
 grep -q "plot_tracks_Tmem26  \[run:" "$TMPOXO/plot-dryrun.txt" || { echo "plot_tracks_Tmem26 not in plot run"; exit 1; }
@@ -147,6 +193,47 @@ fi
 echo "==> dry-run: env_export path opt-in (env_export_enabled = true, -t env_export_pygenometracks)"
 "$OXO" dry-run main.oxoflow -t env_export_pygenometracks env_export_enabled=true > "$TMPOXO/env-dryrun.txt" 2>&1
 grep -q "env_export_pygenometracks  \[run:" "$TMPOXO/env-dryrun.txt" || { echo "env_export_pygenometracks not in env run"; exit 1; }
+
+echo "==> own-data config_export with CLI overrides exports static [config] defaults"
+OWN_DATA="$TMPOXO/own-data"
+mkdir -p "$OWN_DATA"
+cp main.oxoflow "$OWN_DATA/main.oxoflow"
+ln -s "$PWD/scripts" "$OWN_DATA/scripts"
+ln -s "$PWD/test" "$OWN_DATA/test"
+ln -s "$PWD/envs" "$OWN_DATA/envs"
+"$OXO" run "$OWN_DATA/main.oxoflow" --workdir "$OWN_DATA" --skip-env-setup \
+  -t config_export --arg project_name=myName --arg email=override@example.org \
+  > "$TMPOXO/config-override-run.txt" 2>&1
+python3 - "$OWN_DATA/results/genome_tracks/configs/myName_config.yaml" <<'PY'
+import json
+import sys
+cfg = json.load(open(sys.argv[1]))
+assert cfg["project_name"] == "myData", cfg["project_name"]
+assert cfg["email"] == "your.email@example.com", cfg["email"]
+assert cfg["result_path"] == "results", cfg["result_path"]
+PY
+
+echo "==> debug: extra [[sample_groups]] entries merge/cover but stay out of hub/plots"
+EXTRA_WF="$TMPOXO/extra-groups.oxoflow"
+python3 - "$EXTRA_WF" <<'PY'
+import sys
+src = open("main.oxoflow").read()
+marker = '[[values]]\nname = "sc_sample"'
+assert marker in src
+src = src.replace(marker, '[[sample_groups]]\nname = "batch"\nsamples = ["batchA"]\n\n' + marker, 1)
+src = src.replace('plot_enabled = false', 'plot_enabled = true', 1)
+open(sys.argv[1], "w").write(src)
+PY
+"$OXO" debug "$EXTRA_WF" > "$TMPOXO/extra-debug.txt" 2>&1
+grep -q "── Rule: merge_bams_batch_batchA " "$TMPOXO/extra-debug.txt" || { echo "extra group not merged"; exit 1; }
+grep -q "── Rule: coverage_batch_batchA " "$TMPOXO/extra-debug.txt" || { echo "extra group not covered"; exit 1; }
+for r in ucsc_hub plot_tracks_Tmem26; do
+  block=$(rule_block "$r" "$TMPOXO/extra-debug.txt")
+  printf '%s\n' "$block" | grep -F >/dev/null '"untreated,treated" "g1,g2"' || { echo "$r track groups changed"; exit 1; }
+  if printf '%s\n' "$block" | grep -v 'Dependencies:' | grep -F >/dev/null 'batchA'; then
+    echo "$r includes extra [[sample_groups]] entry"; exit 1
+  fi
+done
 
 echo "==> debug: expanded commands contain no literal {wildcards}"
 "$OXO" debug main.oxoflow > "$TMPOXO/debug.txt" 2>&1

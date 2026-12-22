@@ -3,7 +3,12 @@
 Bulk groups come from the `[[sample_groups]]` block in `main.oxoflow`; single-cell
 samples/groups come from `[[values]]` `sc_sample` / `sc_group`
 (`config.sc_samples` and `config.sc_groups` must list the same values); plot
-targets come from `[[pairs]]` (`pair_id` must appear in `gene_list`).
+targets come from `[[pairs]]`. Each `pair_id` must equal the annotation name
+that `annotate_genes` generates from `gene_list`: a gene symbol, or a
+`chr:start-end` region with `:` replaced by `-` (gene_list row
+`chr1:1000-2000` pairs with `pair_id = "chr1-1000-2000"`). Region entries are
+taken verbatim and are not looked up in `genome_bed`, so a region pair ID need
+not appear literally in `gene_list` or the BED.
 The annotation CSV (`sample_annotation`) is copied by `annot_export` as a
 documentation record and does **not** drive the rule graph.
 
@@ -38,7 +43,15 @@ filters can add/select bulk samples. Track consumers (`plot_tracks`,
 - Baseline declarations in canonical engine order yield the explicit bulk
   names; runtime overrides/filters are authoritative bulk samples. When
   `sc_enabled=false`, clear `sc_groups` as well (`sc_groups=`) so track
-  consumers only wait for bulk outputs.
+  consumers only wait for bulk outputs; keep the `[[values]]`
+  `sc_sample`/`sc_group` blocks in place, because the gated sc rules still
+  declare `{sc_sample}`/`{sc_group}` outputs and removing them fails
+  validation with E003.
+- Bulk `{sample}` rules expand over **every** `[[sample_groups]]` entry, not
+  only `cohort`; track consumers (`ucsc_hub`, `plot_tracks`, `igv_report`)
+  expand only over `config.samples_cohort` (the `cohort` entry) +
+  `config.sc_groups`, so extra `[[sample_groups]]` entries are merged and
+  covered but omitted from the hub and plots.
 - `export_config.py` also provides `--bulk-samples WORKFLOW` and
   `--sc-group-names WORKFLOW`, and falls back to an embedded stdlib TOML reader
   on Python < 3.11.

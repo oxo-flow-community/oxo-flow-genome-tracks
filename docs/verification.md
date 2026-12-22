@@ -5,7 +5,9 @@ These are maintainer records; see the README for user instructions.
 
 ## Status history
 
-The original single-stage
+The default bulk path (`merge_bams` → `coverage` → `annotate_genes` →
+`ucsc_hub` + exports) was previously exercised end-to-end with real tools on
+the fixture BAMs. The original single-stage
 single-cell chain (`split_sc_bam` → `merge_sc_bams` → `coverage_sc`) was
 exercised end-to-end on a Linux workstation — the sinto env built, `coverage_sc`
 exited 0 with the fixture BAMs (fixtures already on disk; sinto needs a `CB`

@@ -11,7 +11,8 @@ Upstream (workflow/Snakefile + workflow/rules/common.smk):
   * parse_region(): for "chr:start-end" entries take the coordinates verbatim,
                     count = 1 (no BED lookup, no base_buffer).
   * genes not found in the BED are dropped and written to
-                    {result_path}/genes_not_found.csv.
+                    {result_path}/genes_not_found.csv (written only when some
+                    are missing; a stale file is removed otherwise).
   * gene names with ":" are replaced by "-" (output file naming).
 
 Robustness beyond upstream: the BED may be plain text or gzip-compressed

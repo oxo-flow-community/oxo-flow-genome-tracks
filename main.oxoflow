@@ -58,15 +58,20 @@ pairs_list = ""
 # Single-cell mode (upstream: any annotation 'group' value ending in .tsv
 # switches that sample to sinto barcode splitting). oxo-flow cannot discover
 # groups from TSV contents at load time, so the sc samples, their BAM/metadata
-# paths and the sc groups are declared explicitly. Set sc_enabled = false if
-# you have no single-cell samples.
+# paths and the sc groups are declared explicitly. Set sc_enabled = false and
+# clear sc_groups (optionally sc_samples) if you have no single-cell samples;
+# keep the [[values]] sc_sample/sc_group tables below — the sc rules are gated
+# off by `when`, but validation needs those declarations as wildcard sources
+# for their outputs (removing them fails with E003).
 sc_enabled = true
 # pair-level gtracks plots (opt-in here; upstream always includes them).
-# [[pairs]] is the gene/region fan-out (pair_id must appear in gene_list),
-# while the plotted bigWigs are the coverage tracks of the bulk + sc track
-# groups below — generic group names (g1/g2/treated/untreated) are fine.
+# [[pairs]] is the gene/region plot fan-out: pair_id must equal the annotation
+# name produced from gene_list (a gene symbol, or a chr:start-end region with
+# ':' replaced by '-'; region pair IDs are not looked up in genome_bed).
+# The plotted bigWigs are the coverage tracks of the bulk + sc track groups
+# below — generic group names (g1/g2/treated/untreated) are fine.
 # Default off keeps the mini fixture default graph small; enable with
-# plot_enabled = true (executed in test/run_rules.py with a gtracks stub).
+# plot_enabled = true.
 plot_enabled = false
 # one aligned BAM per sc sample: {sc_bam_dir}/{sc_id}.bam (BAMs need a CB
 # cell-barcode tag per read, see test/fixtures/make_sc_fixtures.py)
@@ -104,7 +109,9 @@ samples = ["untreated", "treated"]
 
 # single-cell fan-out dimensions (upstream derives them from the annotation
 # + metadata TSVs at load time; oxo-flow needs them declared — keep in sync
-# with sc_bam_dir / sc_metadata / sc_groups)
+# with sc_bam_dir / sc_metadata / sc_groups). Keep these tables in place even
+# when sc_enabled = false: they are the wildcard sources for the gated sc
+# rules' outputs (removing them fails validate with E003).
 [[values]]
 name = "sc_sample"
 values = ["sc1", "sc2"]
@@ -289,7 +296,8 @@ conda = "envs/pygenometracks.yaml"
 # extract gene coordinates + isoform counts from the 12-column genome BED
 # (upstream Snakefile load-time parse_gene/parse_region logic, ported to
 # scripts/annotate_genes.py; genes not found in the BED are dropped and
-# written to {result_path}/genome_tracks/genes_not_found.csv)
+# reported in {result_path}/genome_tracks/genes_not_found.csv, written only
+# when some are missing (a stale file is removed otherwise))
 [[rules]]
 name = "annotate_genes"
 description = "Extract gene coordinates, isoform counts and ymax from the genome BED"
@@ -488,11 +496,11 @@ memory = "1000M"
 # the fixture data (see docs/verification.md).
 # The two-stage split (split_sc_bam_sinto + split_sc_bam) that fixes
 # the concurrent-sinto race has been validate/lint/dry-run/debug verified
-# and executed with deterministic stubs/fixtures in test/run_rules.py, but
-# not yet run with real sinto — do not claim it has been.
+# and executed with deterministic stub/fixture tests, but has not yet been
+# run with real sinto.
 # The IGV rules (make_bed + igv_report) remain DRAFT — the igv-reports
-# conda env has not been built yet (shell tested with a create_report stub in
-# test/run_rules.py). The sc rules are gated on config.sc_enabled, the IGV
+# conda env has not been built yet (shell tested with a create_report stub).
+# The sc rules are gated on config.sc_enabled, the IGV
 # rules on config.igv_report_enabled — with the fixture defaults only the sc
 # path is active; igv_report is never in the default graph (upstream
 # deactivated it at v2.0.5).
@@ -508,7 +516,7 @@ memory = "1000M"
 # ONCE per sc_sample: index the staged input BAM once and split every group
 # into a per-sample staging directory. Groups absent in the sample get a
 # HEADER-ONLY BAM here (upstream's touch-empty fallback breaks modern
-# samtools merge, live). Stage 2 (split_sc_bam below) publishes each
+# samtools merge). Stage 2 (split_sc_bam below) publishes each
 # declared sc_bams/{sc_sample}/{sc_group}.bam from the read-only staging dir.
 [[rules]]
 name = "split_sc_bam_sinto"
@@ -535,8 +543,7 @@ fi
 samtools index "$outdir/_stage/input.bam"
 sinto filterbarcodes -b "$outdir/_stage/input.bam" -c "$meta" --outdir "$outdir" -p {threads}
 # group absent in this sample: write a HEADER-ONLY bam — upstream's
-# touch-empty fallback breaks modern samtools merge ('failed to read
-# header', live)
+# touch-empty fallback breaks modern samtools merge ('failed to read header')
 groups="{config.sc_groups}"
 [ -n "$groups" ] || { echo "config.sc_groups is empty; cannot split single-cell groups" >&2; exit 1; }
 for group in ${groups//,/ }; do

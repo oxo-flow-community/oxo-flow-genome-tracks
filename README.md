@@ -21,8 +21,9 @@ browser track hub is generated so all tracks can be shared online.
 **What you get by default.** With the shipped configuration (and the bundled
 single-cell fixture data) the default graph produces merged/indexed BAMs per
 bulk and single-cell group (`merged_bams/`), coverage bigWigs (`bigWigs/`),
-the UCSC hub (`bigWigs/hub.txt`), annotated genes (`genes_annotated.tsv`,
-`genes_not_found.csv`), and provenance exports (`configs/`). Three additional
+the UCSC hub (`bigWigs/hub.txt`), annotated genes (`genes_annotated.tsv`;
+`genes_not_found.csv` is written only when requested gene symbols are missing
+from `genome_bed`), and provenance exports (`configs/`). Three additional
 features are **opt-in and off by default**:
 
 - **Genome track plots** (`plot_enabled = true`, `plot_tracks`): per-gene /
@@ -37,8 +38,9 @@ features are **opt-in and off by default**:
   documentation-only (the checked-in `envs/*.yaml` document the pins).
 
 **Single-cell mode** (`sc_enabled`, default `true` in the shipped config, so
-without single-cell data set `sc_enabled=false` and `sc_groups=`): declare sc
-samples via a CB-tagged BAM + 2-column barcode TSV (`sc_bam_dir` /
+without single-cell data set `sc_enabled=false`, clear `sc_groups=` and
+`sc_samples=`, and keep the `[[values]]` blocks — see the checklist below):
+declare sc samples via a CB-tagged BAM + 2-column barcode TSV (`sc_bam_dir` /
 `sc_metadata`), and declare matching `sc_samples` / `sc_groups` /
 `[[values]]`. sinto `filterbarcodes` splits each sc BAM once per sample
 (`split_sc_bam_sinto`, staged under `sc_sinto/<sc_sample>/`), then
@@ -93,8 +95,14 @@ and `results/` are relative to the working directory by default.
   copy to reflect your run).
 - **Gene list CSV** (`gene_list`, default `test/fixtures/genes.csv`) with
   columns `gene_region,ymax`: one gene symbol or `chr:start-end` region per
-  row; `ymax` sets the optional `--max` axis cap (use `0` for no cap). The
-  `gene_region` values must match the `[[pairs]]` `pair_id`s for plotting.
+  row; `ymax` sets the optional `--max` axis cap (use `0` for no cap).
+  `annotate_genes` writes each resolved target's name with `:` replaced by
+  `-` (e.g. `chr1:1000-2000` becomes `chr1-1000-2000`); for plotting, every
+  `[[pairs]]` `pair_id` must equal that annotation name (for a gene, the gene
+  symbol; for a region, the `chr:start-end` string with `:` replaced by `-`).
+  Region entries are taken verbatim and are never looked up in `genome_bed`;
+  a region pair ID therefore need not appear literally in `gene_list` or the
+  BED.
 - **Genome BED for gene annotation** (`genome_bed`, default
   `test/fixtures/genome_bed/ref.bed.gz`): plain or gzipped UCSC BED; 12-column
   layout expected, `#`/`track`/`browser` headers and blank lines skipped,
@@ -106,30 +114,40 @@ and `results/` are relative to the working directory by default.
   cell-barcode tag per read, plus one 2-column barcode TSV (`barcode<TAB>group`,
   no header) per sample at `<sc_metadata>/<sc_id>.tsv`. Unique group values of
   column 2 must be listed in `config.sc_groups` and `[[values]] sc_group`;
-  sample ids must match `config.sc_samples` and `[[values]] sc_sample`. Set
-  `sc_enabled = false` and clear `sc_groups=` when you have no single-cell
-  data. Single-cell group names must be disjoint from bulk group names
+  sample ids must match `config.sc_samples` and `[[values]] sc_sample`. When
+  you have no single-cell data, set `sc_enabled = false`, clear
+  `sc_groups = ""` (and optionally `sc_samples = ""`), and **keep** the
+  `[[values]]` `sc_sample`/`sc_group` blocks: the sc rules are gated off, but
+  validation needs those declarations as wildcard sources (removing them
+  fails with E003). Single-cell group names must be disjoint from bulk group names
   (`merged_bams/` and `bigWigs/` are shared namespaces); the guards fail
   closed on collisions before touching shared outputs.
 
 **Compute:** `merge_bams`/`coverage` (samtools/bamCoverage) and the sc
 `split_sc_bam_sinto`/`merge_sc_bams`/`coverage_sc` rules use 4 CPUs / 4000 MB;
-`split_sc_bam` and helper rules use 1 CPU / 1000 MB; `igv_report` is fixed at
-the upstream 8000 MB minimum. `[defaults] time_limit = "24h"` gives long
-deepTools/igv-reports runs headroom (fixture-scale rules finish in seconds).
+`annotate_genes`, `plot_tracks` and the `env_export_*` rules use 1 CPU /
+4000 MB; the remaining helper rules (`validate_bulk_samples`, `ucsc_hub`,
+`annot_export`, `gene_list_export`, `config_export`, `split_sc_bam`,
+`make_bed`) use 1 CPU / 1000 MB; `igv_report` is fixed at the upstream
+8000 MB minimum. Per-rule values live in each `[rules.resources]` block.
+`[defaults] time_limit = "24h"` gives long deepTools/igv-reports runs headroom
+(fixture-scale rules finish in seconds).
 
-**Tools:** conda environments with pinned direct dependencies, declared per
+**Tools:** conda environments with pinned dependencies, declared per
 rule in `main.oxoflow` — `envs/pygenometracks.yaml` (samtools 1.19.2,
-deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, gtracks 1.12.6 via
-pip `--require-hashes` with a wheel/sdist hash lock), `envs/sinto.yaml`
-(sinto 0.10.0, samtools 1.18, python 3.10.8, setuptools 80.9.0) and
+deepTools 3.5.5, pyGenomeTracks 3.8, python 3.10.13, seaborn 0.12.2,
+pybedtools 0.10.0, gff2bed 1.0.3, pytest 8.3.5, pip 24.0; gtracks 1.12.6 via
+pip `--require-hashes` with a wheel/sdist hash lock in
+`envs/pygenometracks-pip-lock.txt`), `envs/sinto.yaml` (sinto 0.10.0,
+samtools 1.18, python 3.10.8, setuptools 80.9.0) and
 `envs/igv_reports.yaml` (igv-reports 1.14.1, python 3.8.19, pysam 0.22.0,
 opt-in only). Conda/mamba builds them on first run. Helper rules
 (`annotate_genes`, `ucsc_hub`, `config_export`, `validate_bulk_samples`) need
 only a system `python3` (3.8+); `config_export` uses stdlib `tomllib` on
 Python 3.11+ and falls back to an embedded stdlib-only TOML reader on older
-pythons, failing closed on invalid TOML. Full pin and environment details are
-in [docs/fidelity.md](docs/fidelity.md).
+pythons, failing closed on invalid TOML. Exact pins and hashes live in
+`envs/*.yaml` and `envs/*-pip-lock.txt`; the rule-by-rule mapping is in
+[docs/fidelity.md](docs/fidelity.md).
 
 **Disk:** results land under `results/genome_tracks/`; merged BAMs plus
 per-group bigWigs dominate, plus small `guard/{sample}.ok` markers.
@@ -168,13 +186,26 @@ oxo-flow run main.oxoflow -t env_export_pygenometracks env_export_enabled=true
      samples = ["groupA", "groupB"]
      ```
 
-   - If you have no single-cell data, set `sc_enabled = false`, clear
-     `sc_groups = ""`, and remove/ignore the sc `[[values]]`/`config.sc_samples`
-     entries; otherwise update `[[values]] sc_sample`/`sc_group`,
-     `config.sc_samples`, `config.sc_groups`, `sc_bam_dir` and `sc_metadata`.
-   - `[[pairs]]` `pair_id` (and matching `gene_list` `gene_region`) selects
-     the genes/regions plotted when `plot_enabled = true`; keep pair IDs
-     distinct from bulk/sc group names.
+     Bulk `{sample}` rules (`validate_bulk_samples`, `merge_bams`, `coverage`)
+     expand over **every** `[[sample_groups]]` entry, not only `cohort`;
+     `ucsc_hub`, `plot_tracks` and `igv_report` expand only over the `cohort`
+     entry (`config.samples_cohort`) plus `config.sc_groups`. Put every group
+     you want in the hub/plots in `cohort`; extra `[[sample_groups]]` entries
+     get merged BAMs and coverage bigWigs only.
+   - If you have no single-cell data, set `sc_enabled = false` and clear
+     `sc_groups = ""` (optionally clear `sc_samples = ""`), but **leave the
+     `[[values]]` `sc_sample`/`sc_group` blocks in place**: the sc rules are
+     gated off by `sc_enabled = false`, yet validation needs those declarations
+     as wildcard sources for their outputs (removing them fails with E003).
+     Otherwise update `[[values]] sc_sample`/`sc_group`, `config.sc_samples`,
+     `config.sc_groups`, `sc_bam_dir` and `sc_metadata`.
+   - `[[pairs]]` `pair_id` selects the gene/region plotted when
+     `plot_enabled = true`. It must equal the annotation name generated from
+     `gene_list`: for a gene symbol, that symbol; for a region, the
+     `chr:start-end` entry with `:` replaced by `-` (`gene_list` row
+     `chr1:1000-2000` → `pair_id = "chr1-1000-2000"`). Region pair IDs are
+     taken verbatim from the coordinates (no BED lookup) and are never
+     bigWig/BAM inputs. Keep pair IDs distinct from bulk/sc group names.
 3. Update `sample_annotation` if you want the exported annotation copy to
    match your groups (not required for the run).
 4. Validate, preview and run:
@@ -205,7 +236,7 @@ overridden on the command line as `key=value` (or `--arg key=value`).
 | `email` | `your.email@example.com` | Contact email written to the UCSC hub `hub.txt`; replace with your address (upstream default was an author address). |
 | `genome` | `mm10` | UCSC genome assembly label used in the hub (`bigWigs/{genome}/trackDb.txt`). |
 | `bamCoverage_parameters` | `--binSize 10 --normalizeUsing RPGC --effectiveGenomeSize 2407883318` | deepTools `bamCoverage` options; bin size in bp, `effectiveGenomeSize` in bp (mm10 default; change for other genomes). The rules append `-p {threads}` (4 CPUs), overriding any `-p` here/upstream `-p max`. |
-| `gene_list` | `test/fixtures/genes.csv` | CSV with `gene_region,ymax`; `gene_region` is a gene symbol or `chr:start-end`; `ymax=0` means no `--max` cap. |
+| `gene_list` | `test/fixtures/genes.csv` | CSV with `gene_region,ymax`; `gene_region` is a gene symbol or `chr:start-end`; `ymax=0` means no `--max` cap; annotation names rewrite `:` to `-` (so a region plots with `pair_id` = `chr-start-end`). |
 | `genome_bed` | `test/fixtures/genome_bed/ref.bed.gz` | Genome BED for gene annotation (plain or gzip; 12-column UCSC layout). |
 | `x_axis` | `bottom` | x-axis placement passed to gtracks (`--x-axis`). |
 | `width` | `20` | Plot width passed to gtracks (`--width`). |
@@ -214,11 +245,11 @@ overridden on the command line as `key=value` (or `--arg key=value`).
 | `track_colors` | `untreated=#800080,treated=#00FFFF` | Comma-joined `group=#hex`; groups not listed default to `#000000`. |
 | `pairs_list` | `""` | Engine-derived pair-ID list (populated from `[[pairs]]`); empty template default. |
 | `plot_enabled` | `false` | Enable `plot_tracks` (gene/region gtracks plots); off by default in this port. |
-| `sc_enabled` | `true` | Single-cell chain gate; set `false` (and clear `sc_groups`) without single-cell data. |
+| `sc_enabled` | `true` | Single-cell chain gate; set `false` (clear `sc_groups` and optionally `sc_samples`, but keep the `[[values]]` blocks) without single-cell data. |
 | `sc_bam_dir` | `test/fixtures/sc_bams` | Directory of `{sc_id}.bam` single-cell BAMs (each read needs a `CB` tag). |
 | `sc_metadata` | `test/fixtures/sc_metadata` | Directory of `{sc_id}.tsv` barcode→group TSVs (2 columns, no header). |
-| `sc_groups` | `g1,g2` | Comma-separated single-cell track groups (unique TSV column-2 values); disjoint from bulk group names. |
-| `sc_samples` | `sc1,sc2` | Comma-separated sc sample ids; must match `[[values]] sc_sample` (exact input list for `merge_sc_bams`). |
+| `sc_groups` | `g1,g2` | Comma-separated single-cell track groups (unique TSV column-2 values); disjoint from bulk group names; clear (`sc_groups = ""`) when `sc_enabled=false`. |
+| `sc_samples` | `sc1,sc2` | Comma-separated sc sample ids; must match `[[values]] sc_sample` (exact input list for `merge_sc_bams`); may be cleared when `sc_enabled=false`. |
 | `igv_report_enabled` | `false` | Enable `make_bed` + `igv_report` (opt-in; deactivated upstream). |
 | `igv_report_memory` | `"8000M"` | Informational mirror of the rule's fixed 8000 MB (upstream dynamic `max(2 × size, 8000)` not expressible statically). |
 | `env_export_enabled` | `false` | Enable the three `env_export_*` conda env snapshot rules (opt-in). |
@@ -226,8 +257,14 @@ overridden on the command line as `key=value` (or `--arg key=value`).
 
 **Group fan-out and guards.** Bulk groups come from `[[sample_groups]]`; sc
 samples/groups from `[[values]]` `sc_sample` × `sc_group` (match them in
-`sc_samples`/`sc_groups`); plot targets from `[[pairs]]` (pair IDs must appear
-in the gene list and are never bigWig/BAM inputs). Keep the annotation CSV,
+`sc_samples`/`sc_groups`); plot targets from `[[pairs]]` (each `pair_id` must
+equal the annotation name from `gene_list` — a gene symbol, or a region with
+`:` replaced by `-` — and pair IDs are never bigWig/BAM inputs). The engine
+expands bulk `{sample}` rules over **every** `[[sample_groups]]` entry, while
+track consumers (`ucsc_hub`, `plot_tracks`, `igv_report`) expand only over
+`config.samples_cohort` (the `cohort` entry) + `config.sc_groups`; extra
+`[[sample_groups]]` entries therefore produce `merged_bams/` and `bigWigs/`
+only and are omitted from the hub and plots. Keep the annotation CSV,
 gene list, genome BED, metadata TSVs and BAMs in sync with these tables and
 `bam_dir`. The engine's derived `config.samples_list` also contains pair IDs,
 so track consumers expand over `config.samples_cohort` and
@@ -235,7 +272,7 @@ so track consumers expand over `config.samples_cohort` and
 `export_config.py --runtime-bulk-samples` and `--sc-group-names` (details:
 [docs/runtime-samples.md](docs/runtime-samples.md);
 [defined-input checker](docs/script-linking.md)). When `sc_enabled=false`,
-clear `sc_groups=`.
+clear `sc_groups=` and keep the `[[values]]` blocks in place (gated off).
 
 ## Outputs
 
@@ -252,23 +289,29 @@ results/genome_tracks/
 ├── sc_sinto/{sc_sample}/              staged per-sample sinto split (input + per-group BAMs)
 ├── sc_bams/{sc_sample}/{sc_group}.bam published single-cell per-group BAMs
 ├── genes_annotated.tsv                annotated gene/region coordinates (name, chr, start, end, count, ymax)
-├── genes_not_found.csv                requested genes missing from genome_bed
+├── genes_not_found.csv                CONDITIONAL: requested gene symbols missing from genome_bed (absent when all resolve)
 ├── guard/{sample}.ok                  validate_bulk_samples marker
 ├── configs/{project_name}_annot.csv   copy of sample_annotation (documentation)
 ├── configs/gene_list.csv              copy of gene_list
-├── configs/{project_name}_config.yaml runtime-effective config (incl. CLI overrides)
+├── configs/{project_name}_config.yaml JSON dump of static [config] defaults (not CLI overrides)
 ├── tracks/{pair_id}.{file_type}       OPT-IN plot_tracks output (plot_enabled=true)
 ├── igv-report.html                    OPT-IN IGV report (igv_report_enabled=true)
 └── envs/{pygenometracks,sinto,igv_reports}.yaml  OPT-IN env exports (env_export_enabled=true)
 ```
 
-Open `bigWigs/hub.txt` to use the UCSC hub (point the browser at that file or
-serve `results/genome_tracks/bigWigs/` over HTTP). Inspect
-`genes_annotated.tsv` / `genes_not_found.csv` to confirm gene/region
-annotation, `merged_bams/*.bam(.bai)` and `bigWigs/*.bw` for track data, and
-`configs/{project_name}_config.yaml` for the runtime parameters. The hub and
-coverage tracks are produced for every group in `config.samples_cohort` +
-`config.sc_groups`.
+To use the UCSC hub, serve `results/genome_tracks/bigWigs/` over HTTP(S) and
+open the served `hub.txt` URL in the UCSC Genome Browser (UCSC fetches hub
+files over HTTP(S); a local file path alone is not a usable hub URL). Inspect
+`genes_annotated.tsv` (and `genes_not_found.csv` when present — it lists only
+missing gene symbols, never regions) to confirm gene/region annotation,
+`merged_bams/*.bam(.bai)` and `bigWigs/*.bw` for track data, and
+`configs/{project_name}_config.yaml` for the declared `[config]` defaults.
+That file is a JSON dump of the workflow file's static `[config]` table
+(upstream `json.dump(config)` parity); its name uses the effective
+`project_name`, but CLI `--arg`/positional overrides are not written into it.
+`merged_bams/` and `bigWigs/` are produced for every `[[sample_groups]]`
+bulk sample plus `config.sc_groups`; the hub and plots include only
+`config.samples_cohort` (the `cohort` entry) + `config.sc_groups`.
 
 ## Status and tested scope
 
@@ -291,11 +334,11 @@ sinto/conda environments. Status history and remaining real-tool scope are in
 | Symptom | Cause / fix |
 |---|---|
 | `merge_bams` finds no inputs / missing BAMs | Put BAMs in `<bam_dir>/<group>/*.bam`; `[[sample_groups]]` `samples` must equal the group folder names in `bam_dir`. |
-| Adding rows/groups to `annotation.csv` does nothing | Expected: the annotation CSV is documentation only. Edit `[[sample_groups]]` (bulk), `[[values]]` (sc) and `[[pairs]]` (plots) in `main.oxoflow`; keep `config.samples_cohort`/`sc_groups` inputs in sync. |
-| `plot_tracks` / `tracks/*.pdf` missing | `plot_enabled` is `false` by default in this port. Run with `plot_enabled=true` (and `-t plot_tracks`); pair IDs must exist in `gene_list` and the genome BED. |
-| Single-cell rules run or fail when you have no sc data | Set `sc_enabled = false` and `sc_groups = ""`; ensure no `[[values]] sc_sample`/`sc_group` remain in the graph. |
+| Adding rows/groups to `annotation.csv` does nothing | Expected: the annotation CSV is documentation only. Edit `[[sample_groups]]` (bulk), `[[values]]` (sc) and `[[pairs]]` (plots) in `main.oxoflow`; `config.samples_cohort` is derived from the `cohort` `[[sample_groups]]` entry (not a user-editable key), so keep the `[[sample_groups]]`, `[[values]]` and `sc_groups` declarations in sync. |
+| `plot_tracks` / `tracks/*.pdf` missing | `plot_enabled` is `false` by default in this port. Run with `plot_enabled=true` (and `-t plot_tracks`). Each `[[pairs]]` `pair_id` must equal the annotation name from `gene_list`: a gene symbol present in `genome_bed`, or a region `chr:start-end` with `:` replaced by `-` (e.g. `chr1-1000-2000` for `chr1:1000-2000`); region IDs are not looked up in the BED and need not appear literally in `gene_list`. |
+| Single-cell rules run or fail when you have no sc data | Set `sc_enabled = false` and `sc_groups = ""` (optionally `sc_samples = ""`); **leave the `[[values]]` `sc_sample`/`sc_group` blocks in place** — the rules are gated off, but validation needs those declarations as wildcard sources (removing them fails with E003). |
 | `single-cell group collides` / pair ID ambiguity errors | Bulk and single-cell group names must be disjoint, and pair IDs must not equal group names. The guards fail closed before touching shared outputs; rename the group/pair. |
-| `genes_not_found.csv` lists a gene, or annotation is ambiguous | Gene names must occur on a single chromosome in `genome_bed`; for regions ensure `chr:start-end` coordinates/contig names match the BED. |
+| `genes_not_found.csv` lists a gene, or annotation is ambiguous | `genes_not_found.csv` is written only when requested gene symbols are absent from `genome_bed`; region entries are never listed there and are not checked against the BED (ensure region coordinates/contig names are compatible with the coverage bigWigs and hub `genome`). Gene names must occur on a single chromosome in `genome_bed`. |
 | Wrong coverage scale or genome label in hub | Update both `genome` and `bamCoverage_parameters` `--effectiveGenomeSize` for your assembly (default is mm10). |
 | bamCoverage uses unexpected threads | The rule appends `-p {threads}` (4), overriding any `-p` in `bamCoverage_parameters` or upstream `-p max`; edit rule resources if you need a different count. |
 | IGV report / env exports fail | Both are opt-in DRAFT branches; the IGV env is not built by default and `env_export_*` requires conda plus built environments. See [docs/verification.md](docs/verification.md). |
@@ -316,8 +359,9 @@ instead of the annotation CSV `bam` column (which is still copied for
 documentation); `bamCoverage` gets `-p {threads}` instead of `-p max`;
 `plot_tracks` is opt-in here (`plot_enabled=false`); `env_export` and the IGV
 report are opt-in/off by default; and per-bulk-sample/collision guards were
-added. The full rule-by-rule fidelity table, configuration mapping and
-environment-pin details are in [docs/fidelity.md](docs/fidelity.md).
+added. The full rule-by-rule fidelity table and configuration mapping are in
+[docs/fidelity.md](docs/fidelity.md); exact package pins and the pip hash lock
+are in `envs/*.yaml` and `envs/*-pip-lock.txt` (summary in Tools above).
 
 ## Test
 
