@@ -745,7 +745,11 @@ class TestEnvPinsAndStaticSweep(unittest.TestCase):
             '          echo "' + digest + '  oxo-flow.tar.gz" | sha256sum -c -\n', "")
         self.assertFalse(pinned(mutant))
         self.assertIn("releases/latest", mutant)
-        self.assertNotIn("sha256sum -c", mutant)
+        # Engine-scoped: the mutant must have lost the engine pin's checksum
+        # verification. (Other steps may checksum their own downloads, e.g.
+        # the pinned Miniforge installer; the guard is about the engine asset.)
+        self.assertNotIn(digest, mutant)
+        self.assertNotIn('oxo-flow.tar.gz" | sha256sum -c -', mutant)
 
     def test_sc_and_bulk_group_names_are_disjoint_and_guarded(self):
         wf = tomllib.loads((ROOT / "main.oxoflow").read_text())
