@@ -7,7 +7,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Room for the bounded linux-64 conda solves (300s cap per env, honest
+    # SKIP on timeout/network) in test/check_env_solve.py.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -20,5 +22,32 @@ jobs:
           sudo mv oxo-flow /usr/local/bin/
           oxo-flow --version
 
+      # Pinned Miniforge conda (libmamba solver) so test/check_env_solve.py
+      # executes the real linux-64 dry-run solves instead of the honest
+      # "conda not found on PATH" skip. Only the conda binary is exposed on
+      # PATH so the suite keeps running on the system python3 (3.11+; the
+      # parity test harness imports stdlib tomllib).
+      - name: Install pinned conda (Miniforge 26.11.0-0)
+        run: |
+          curl -fL -o miniforge.sh \
+            https://github.com/conda-forge/miniforge/releases/download/26.11.0-0/Miniforge3-26.11.0-0-Linux-x86_64.sh
+          echo "40056e9f80834988db372dd68fe3c62d1dde98ea1d83d47c68e3850e64d188d7  miniforge.sh" | sha256sum -c -
+          bash miniforge.sh -b -p "$RUNNER_TEMP/miniforge"
+          mkdir -p "$RUNNER_TEMP/conda-bin"
+          ln -s "$RUNNER_TEMP/miniforge/bin/conda" "$RUNNER_TEMP/conda-bin/conda"
+          "$RUNNER_TEMP/conda-bin/conda" --version
+          echo "$RUNNER_TEMP/conda-bin" >> "$GITHUB_PATH"
+
+      # Interpreter for the pre-3.11 fallback parity test in
+      # test/test_export_config_toml.py via its PRE311_PYTHON hook (must be
+      # < 3.11 and without stdlib tomllib). Never put on PATH: the parity
+      # harness itself needs the system python3 3.11+ as reference.
+      - name: Create Python 3.10 interpreter for the pre-3.11 parity test
+        run: |
+          conda create -y -q -p "$RUNNER_TEMP/pre311-py" -c conda-forge 'python=3.10'
+          "$RUNNER_TEMP/pre311-py/bin/python3.10" -c "import sys, importlib.util; assert sys.version_info < (3, 11) and importlib.util.find_spec('tomllib') is None; print('pre-3.11 parity interpreter ready:', sys.version.split()[0])"
+
       - name: Validate, lint, dry-run and env/rule tests
+        env:
+          PRE311_PYTHON: ${{ runner.temp }}/pre311-py/bin/python3.10
         run: ./test/run.sh
